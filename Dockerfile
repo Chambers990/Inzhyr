@@ -271,6 +271,125 @@ def pdf_report(month, rows):
     SimpleDocTemplate(out).build([Paragraph(f"Табель · {month}",styles["Heading1"]),table([["Працівник","Разом (год:хв)"]]+[[n,hrs(m)] for n,m in sorted(totals.items())],[300,120]),Spacer(1,18),table([["Працівник","Дата","Об’єкт","Год:хв"]]+[[n,d,s,hrs(m)] for n,d,s,m in rows],[130,85,155,50])])
     return out.getvalue()
 
+
+def parse_personal(arg, received):
+    fields=[x.strip() for x in arg.split("|",3)]
+    if len(fields)!=4 or not fields[0] or not fields[1] or not fields[2]:
+        raise ValueError("потрібні 4 поля через | : дата, об’єкт, час або -, примітка")
+    day,place,clock,note=fields
+    if len(day)>40 or len(place)>120 or len(clock)>42 or len(note)>1200:
+        raise ValueError("запис задовгий: примітка має бути до 1200 знаків")
+    if "\n" in day+place+clock:
+        raise ValueError("дату, об’єкт і час напиши в одному рядку")
+    marker="PERSONALWORKLOG"
+    parsed=parse(day+"\n"+("00:00–01:00" if clock in ("-","—","–") else clock)+"\n"+marker,
+                 received,[(re.compile(marker),"Журнал")])
+    if not parsed:
+        raise ValueError("не вдалося прочитати дату або час")
+    return parsed[0], place, None if clock in ("-","—","–") else parsed[2], note
+
+def personal_pdf(month,rows):
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from xml.sax.saxutils import escape
+    font=next((p for p in [os.getenv("FONT_PATH"),"C:/Windows/Fonts/arial.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/System/Library/Fonts/Supplemental/Arial.ttf"] if p and Path(p).is_file()),None)
+    if not font:
+        raise RuntimeError("no unicode font")
+    pdfmetrics.registerFont(TTFont("Work",font))
+    styles=getSampleStyleSheet()
+    styles["Heading1"].fontName=styles["BodyText"].fontName="Work"
+    out=io.BytesIO()
+    hrs=lambda m:f"{m//60}:{m%60:02}"
+    wrap=lambda s:Paragraph(escape(str(s)).replace("\n","<br/>"),styles["BodyText"])
+    data=[["Дата","Об’єкт","Год:хв","Робота / примітка"]]
+    data.extend([day,site,hrs(mins) if mins is not None else "—",note or "—"] for day,site,mins,note in rows)
+    table=Table([[wrap(c) for c in r] for r in data],colWidths=[77,100,50,213],repeatRows=1)
+    table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dce8f4")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f3f5f7")])]))
+    summary=f"Разом: {hrs(sum(r[2] or 0 for r in rows))} · Записів без часу: {sum(r[2] is None for r in rows)}"
+    SimpleDocTemplate(out).build([Paragraph(f"Мій журнал · {month}",styles["Heading1"]),wrap(summary),Spacer(1,12),table])
+    return out.getvalue()
+
+
+TEAM_LINE=re.compile(r"^([^:/|]{1,60}):\s*(.+)$")
+TEAM_SEP=re.compile(r"\s+/\s*|\s*/\s+")
+def parse_manual_team(text, received):
+    lines=[x.strip() for x in text.splitlines() if x.strip()]
+    if not lines or len(lines)>60:
+        raise ValueError("потрібно від 1 до 60 рядків")
+    day=received
+    header=lines[0].removeprefix("Дата:").removeprefix("дата:").strip()
+    if any(p.fullmatch(header) for p in (ISO_DATE, NUM_DATE, TEXT_DATE)):
+        try:
+            d,_,_,_=parse_personal(header+" | Запис | - | ",received)
+            day=date.fromisoformat(d)
+        except ValueError as e:
+            raise ValueError("Дата: "+str(e)) from None
+        lines=lines[1:]
+    if not lines:
+        raise ValueError("після дати додай хоча б одного працівника")
+    rows=[]
+    for i,line in enumerate(lines,1):
+        m=TEAM_LINE.fullmatch(line)
+        if not m or not m[1].strip():
+            raise ValueError(f"Рядок {i}: потрібен формат Імʼя: час / обʼєкт / робота.")
+        name=" ".join(m[1].split())
+        fields=TEAM_SEP.split(m[2],maxsplit=2)
+        if len(fields)<2:
+            fields=m[2].split("/",2)
+        if len(fields)<2 or not fields[1].strip():
+            raise ValueError(f"Рядок {i}, {name}: не бачу обʼєкта.")
+        clock,site=map(str.strip,fields[:2])
+        note=" ".join(fields[2].split()) if len(fields)>2 else ""
+        if clock in ("-","—","–"):
+            raise ValueError(f"Рядок {i}, {name}: потрібно вказати час.")
+        try:
+            _,site,mins,note=parse_personal(day.isoformat()+" | "+site+" | "+clock+" | "+note,received)
+        except ValueError as e:
+            raise ValueError(f"Рядок {i}, {name}: {e}") from None
+        start=end=None
+        clocks=list(TIME_RANGE.finditer(clock))
+        if len(clocks)==1:
+            _,h1,_,m1,_,h2,_,m2=clocks[0].groups()
+            start=int(h1)*60+int(m1 or 0)
+            end=int(h2)*60+int(m2 or 0)
+        rows.append((day.isoformat(),name,name.casefold(),site,mins,note,start,end))
+    return day,rows
+
+def manual_team_pdf(month,rows):
+    from collections import Counter
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from xml.sax.saxutils import escape
+    font=next((p for p in [os.getenv("FONT_PATH"),"C:/Windows/Fonts/arial.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/System/Library/Fonts/Supplemental/Arial.ttf"] if p and Path(p).is_file()),None)
+    if not font:
+        raise RuntimeError("no unicode font")
+    pdfmetrics.registerFont(TTFont("Team",font))
+    styles=getSampleStyleSheet()
+    styles["Heading1"].fontName=styles["BodyText"].fontName="Team"
+    out=io.BytesIO()
+    hrs=lambda m:f"{m//60}:{m%60:02}"
+    wrap=lambda s:Paragraph(escape(str(s)),styles["BodyText"])
+    total=Counter()
+    names={}
+    for day,name,site,mins,note in rows:
+        key=name.casefold()
+        names.setdefault(key,name)
+        total[key]+=mins
+    def table(data,widths):
+        t=Table([[wrap(c) for c in r] for r in data],colWidths=widths,repeatRows=1)
+        t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dce8f4")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f3f5f7")])]))
+        return t
+    summary=table([["Працівник","Разом (год:хв)"]]+[[names[n],hrs(m)] for n,m in sorted(total.items())],[300,140])
+    details=table([["Дата","Працівник","Об’єкт","Год:хв","Робота"]]+[[d,n,s,hrs(m),note or "—"] for d,n,s,m,note in rows],[72,75,95,48,150])
+    SimpleDocTemplate(out).build([Paragraph(f"Мій табель · {month}",styles["Heading1"]),summary,Spacer(1,14),details])
+    return out.getvalue()
+
 def run():
     from zoneinfo import ZoneInfo
     tz=ZoneInfo("Europe/Prague")
@@ -290,6 +409,9 @@ def run():
       CREATE TABLE IF NOT EXISTS shifts(mid INTEGER PRIMARY KEY,topic INTEGER,day TEXT,site TEXT,mins INTEGER);
       CREATE TABLE IF NOT EXISTS review(mid INTEGER PRIMARY KEY,topic INTEGER,reason TEXT);
       CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS personal_log(mid INTEGER PRIMARY KEY,day TEXT NOT NULL,place TEXT NOT NULL,mins INTEGER,note TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS manual_team(mid TEXT,line INTEGER,day TEXT,name TEXT,norm_name TEXT,site TEXT,mins INTEGER,note TEXT,start INTEGER,end INTEGER,PRIMARY KEY(mid,line));
+      CREATE INDEX IF NOT EXISTS manual_team_day_person ON manual_team(day,norm_name);
     """)
     def aliases():
         return [(re.compile(r"(?<!\w)"+re.escape(a)+r"(?!\w)",re.I),b)
@@ -342,7 +464,53 @@ def run():
             tell(cid,"Ти власник. У тестовій групі напиши /bind, потім у кожній тестовій темі /worker Імʼя.")
             return
         if private:
-            if not owner or uid!=owner or edited:
+            if not owner or uid!=owner:
+                return
+            if cmd=="/my":
+                mid=m["message_id"]
+                if edited and not db.execute("SELECT 1 FROM personal_log WHERE mid=?",(mid,)).fetchone():
+                    return
+                if not arg.strip():
+                    if not edited:
+                        tell(cid,"Пиши одним повідомленням:\n/my 4.12 | Na Křečku | 06:00–16:30 | зробив обмір\nЯкщо запис без годин, заміни час на -.")
+                    return
+                try:
+                    d,site,mins,note=parse_personal(arg,datetime.fromtimestamp(m["date"],tz).date())
+                except ValueError as e:
+                    tell(cid,"Не збережено: "+str(e)+". Приклад: /my 4.12 | Na Křečku | 06:00–16:30 | зробив обмір")
+                    return
+                with db:
+                    db.execute("INSERT OR REPLACE INTO personal_log VALUES (?,?,?,?,?)",(mid,d,site,mins," ".join(note.split())))
+                h=f"{mins//60}:{mins%60:02}" if mins is not None else "без часу"
+                tell(cid,f"Мій журнал: {d} · {site} · {h}. Табель хлопців не змінено.")
+                return
+            if edited:
+                return
+            if cmd=="/myreport":
+                month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
+                if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
+                    tell(cid,"Формат місяця: /myreport 2026-12"); return
+                rows=db.execute("SELECT day,name,site,mins,note FROM manual_team WHERE substr(day,1,7)=? ORDER BY day,norm_name,start,mid,line",(month,)).fetchall()
+                if not rows:
+                    tell(cid,"У твоєму табелі за цей місяць записів ще немає. Спершу прив’яжи окрему групу через /mybind."); return
+                try:
+                    blob=manual_team_pdf(month,rows)
+                except (ImportError,RuntimeError):
+                    tell(cid,"Не вдалося створити PDF. Записи збережені."); return
+                document(cid,f"my-timesheet-{month}.pdf",blob,"application/pdf")
+                return
+            if cmd=="/myownreport":
+                month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
+                if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
+                    tell(cid,"Формат місяця: /myreport 2026-12"); return
+                rows=db.execute("SELECT day,place,mins,note FROM personal_log WHERE substr(day,1,7)=? ORDER BY day,mid",(month,)).fetchall()
+                if not rows:
+                    tell(cid,"За цей місяць у твоєму журналі записів ще немає."); return
+                try:
+                    blob=personal_pdf(month,rows)
+                except (ImportError,RuntimeError):
+                    tell(cid,"Не вдалося створити PDF. Записи в журналі збережені."); return
+                document(cid,f"my-journal-{month}.pdf",blob,"application/pdf")
                 return
             if cmd=="/crewcheck":
                 leader=arg.strip()
@@ -370,7 +538,7 @@ def run():
                     tell(cid,"На цьому фото немає текстового підпису. Перешли підпис або сам текст звіту.")
                 return
             if cmd=="/start":
-                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми. /crewcheck Імʼя — пробний розбір звіту партяка. /workers — усі прив’язані гілки.")
+                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми. /crewcheck Імʼя — пробний розбір звіту партяка. /workers — усі прив’язані гілки. /mybind у новій групі — прив’язати свій окремий табель; /myreport — його PDF у приваті.")
             elif cmd=="/workers":
                 month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
                 if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
@@ -420,9 +588,58 @@ def run():
                         w.writerow([safe(n),d,site,str(round(mins/60,4)).replace(".",","),mins])
                     document(cid,f"timesheet-{month}.csv",s.getvalue().encode("utf-8-sig"),"text/csv")
             return
-        if chat["type"]!="supergroup" or not owner:
+        if chat["type"] not in ("group","supergroup") or not owner:
             return
         group=cfg("group"); thread=m.get("message_thread_id")
+        manual_group=cfg("manual_group")
+        if manual_group==str(cid) and m.get("migrate_to_chat_id"):
+            save("manual_group",m["migrate_to_chat_id"])
+            return
+        if not edited and uid==owner and cmd=="/mybind":
+            if group==str(cid):
+                tell(cid,"Це робоча група. /mybind пиши тільки в окремій групі «Мій табель».",thread)
+                return
+            if manual_group and manual_group!=str(cid):
+                tell(cid,"До мого табеля вже прив’язана інша група.",thread)
+                return
+            save("manual_group",cid)
+            tell(cid,"Групу «Мій табель» прив’язано. Пиши дату й далі:\nПрацівник: 6-16 / Об’єкт / що робив\n\nБез дати беру день надсилання. /myreport у приваті бота дає окремий PDF.",thread)
+            return
+        if manual_group==str(cid):
+            if uid!=owner or not raw or raw.startswith("/"):
+                return
+            key_id=f"{cid}:{m['message_id']}"
+            known_manual=bool(db.execute("SELECT 1 FROM manual_team WHERE mid=? LIMIT 1",(key_id,)).fetchone()) if edited else False
+            if edited and not known_manual:
+                return
+            if not edited and not any(TEAM_LINE.fullmatch(x.strip()) and "/" in x for x in raw.splitlines()):
+                return
+            mid=key_id
+            try:
+                recorded, entries=parse_manual_team(raw,datetime.fromtimestamp(m["date"],tz).date())
+            except ValueError as e:
+                tell(cid,"Нічого не змінено. "+str(e),thread)
+                return
+            slots={}
+            for day,name,normalized,site,mins,note,start,end in entries:
+                key=(day,normalized)
+                if key not in slots:
+                    slots[key]=list(db.execute("SELECT start,end FROM manual_team WHERE day=? AND norm_name=? AND mid!=?",(day,normalized,mid)))
+                if any(start is None or end is None or a is None or b is None or (start<b and a<end) for a,b in slots[key]):
+                    tell(cid,f"Нічого не змінено: у {name} за {day} є запис, що може дублювати години. Перевір старий запис або відредагуй своє попереднє повідомлення.",thread)
+                    return
+                slots[key].append((start,end))
+            with db:
+                db.execute("DELETE FROM manual_team WHERE mid=?",(mid,))
+                db.executemany("INSERT INTO manual_team VALUES (?,?,?,?,?,?,?,?,?,?)",[(mid,i,*row) for i,row in enumerate(entries)])
+            total={}
+            for _,name,norm,_,mins,_,_,_ in entries:
+                total.setdefault(norm,[name,0])[1]+=mins
+            details=", ".join(f"{n} {m//60}:{m%60:02}" for n,m in total.values())
+            tell(cid,f"Мій табель · {recorded.strftime('%d.%m.%Y')}: {details}."[:3900],thread)
+            return
+        if chat["type"]!="supergroup":
+            return
         if not edited and uid==owner and cmd=="/bind":
             if group and group!=str(cid):
                 return
@@ -460,6 +677,8 @@ def run():
                 db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,day,site,mins))
             worker=db.execute("SELECT name FROM workers WHERE topic=?",(thread,)).fetchone()[0]
             tell(cid,f"Зараховано: {worker} · {day} · {site} · {mins//60}:{mins%60:02}",thread)
+            return
+        if cmd.startswith("/"):
             return
         mid=m["message_id"]
         # Handle Telegram retries and edits idempotently; keep ambiguous entries out of totals.
