@@ -18,6 +18,8 @@ SITES = [
     (re.compile(r"\b(?:na\s+)?k[řr]e[čc]ku\b", re.I), "Na Křečku"),
     (re.compile(r"\b(?:sm[ií]chov|см[іи]хов|сихов|olow|olw|олов)\b", re.I), "Smíchov / OLOW"),
     (re.compile(r"\b(?:[čc]esk[áa]\s+spo[řr]iteln[áa]|чеська\s+спожительна)\b", re.I), "Česká spořitelna"),
+    (re.compile(r"\b(?:bohdaleck[áa]|богдалецьк[аій])\b", re.I), "Bohdalecká"),
+    (re.compile(r"\b(?:hostiva[řr]|[гх]ост[іи]вар[жш]?)\b", re.I), "Hostivař"),
 ]
 def parse(raw, received):
     d = DAY.search(raw)
@@ -39,9 +41,125 @@ def parse(raw, received):
     if not 0 < minutes <= 18*60:
         raise ValueError("час зміни треба уточнити")
     sites = [label for pattern,label in SITES if pattern.search(raw)]
-    if len(sites) != 1:
-        raise ValueError("об'єкт не розпізнано або їх кілька")
-    return str(day), sites[0], minutes
+    if not sites:
+        raise ValueError("об'єкт не розпізнано")
+    site = sites[0] if len(sites) == 1 else " + ".join(sites) + " (час не розподілено)"
+    return str(day), site, minutes
+
+
+CREW_SITES = SITES + [
+    (re.compile(r"\b(?:на\s+)?кречку\b", re.I), "Na Křečku"),
+    (re.compile(r"\b(?:cм|см|sm)\s*8\b", re.I), "SM8"),
+    (re.compile(r"\b(?:п[иыі]л[ьз]?[зс]ень|plzeň|plzen)\b", re.I), "Plzeň"),
+]
+CREW_DAY = re.compile(r"(?m)^[ \t]*(?:📅|📆|🗓️?|[-•])?[ \t]*(\d{1,2})\.(\d{1,2})(?:\.(\d{4}|\d{2}))?\.?(?!\d)")
+CREW_WORK = re.compile(r"монта[жш]|вигото|изготов|прийом|прием|приём|пакува|постав|демонта|протяг|сверл|свердл|завез", re.I)
+CREW_COUNT = re.compile(r"^\s*(\d+)\s+(?:люд|чел|осіб|осіб)",re.I)
+CREW_PERSON = re.compile(r"[^\W\d_]+(?:[’'\-][^\W\d_]+)*",re.UNICODE)
+
+def preview_crew(raw, leader, received):
+    raw=raw[:12000]
+    markers=list(CREW_DAY.finditer(raw))
+    out=[]
+    rows=[]
+    notes=[]
+    def find_site(line):
+        return list(dict.fromkeys(label for pat,label in CREW_SITES if pat.search(line)))
+    def bare(line):
+        return line.strip(" \t-•🕐🕑🕒🕓⏱️🕰🧑👷👥🏗️🔧🛠🕘🕙🕚🕛🕕🕖🕗")
+    def append_line(day, site, people, match, work, expected=None):
+        h1,m1,h2,m2=map(int,match.groups())
+        minutes=h2*60+m2-h1*60-m1
+        if not site or not people or (expected is not None and len(people)!=expected) or max(h1,h2)>23 or max(m1,m2)>59 or not 0<minutes<=1080:
+            notes.append(f"{day} · {site or 'об’єкт не визначено'}: потрібно звірити людей або час.")
+            return
+        for person in dict.fromkeys(people):
+            rows.append((day,site,person,minutes,work))
+    for j,d in enumerate(markers):
+        year=int(d[3]) if d[3] else received.year
+        if year<100:
+            year+=2000
+        try:
+            dt=date(year,int(d[2]),int(d[1]))
+            if not d[3] and dt>received and (dt-received).days>180:
+                dt=dt.replace(year=year-1)
+        except ValueError:
+            notes.append("Некоректна дата: "+d[0].strip())
+            continue
+        day=dt.strftime("%d.%m.%Y")
+        before=raw[:d.start()].splitlines() if j==0 else []
+        end=markers[j+1].start() if j+1<len(markers) else len(raw)
+        lines=[bare(line) for line in raw[d.end():end].splitlines() if bare(line)]
+        preceding=list(dict.fromkeys(a for line in before for a in find_site(line)))
+        site=preceding[0] if len(preceding)==1 else None
+        current=[]
+        sections=[]
+        for line in lines:
+            choices=find_site(line)
+            if choices:
+                if len(choices)>1:
+                    notes.append(f"{day}: кілька об’єктів в одному рядку, перевір їх вручну.")
+                    if current: sections.append((site,current))
+                    current=[]; site=None
+                    continue
+                new_site=choices[0]
+                if site and site!=new_site and current:
+                    sections.append((site,current)); current=[]
+                site=new_site
+                # Preserve descriptions written on the same line as the site.
+                cleaned=line
+                for pat,label in CREW_SITES:
+                    if label==site:
+                        cleaned=pat.sub("",cleaned)
+                if bare(cleaned): current.append(bare(cleaned))
+            else:
+                current.append(line)
+        if current:
+            sections.append((site,current))
+        for site, part in sections:
+            clocks=[(i,m) for i,l in enumerate(part) for m in CLOCK.finditer(l)]
+            if not clocks:
+                notes.append(f"{day} · {site or 'невідомий об’єкт'}: немає годин.")
+                continue
+            desc_idx=[i for i,l in enumerate(part) if CREW_WORK.search(l)]
+            people_idx=[]
+            for i,line in enumerate(part):
+                if CLOCK.search(line) or CREW_COUNT.search(line) or i in desc_idx:
+                    continue
+                # Following descriptions may wrap onto multiple lines.
+                if i and i-1 in desc_idx and ("," in part[i-1][-2:] or line[:1].islower()):
+                    desc_idx.append(i)
+                    continue
+                candidate=CREW_PERSON.findall(line)
+                if candidate and all(n[0].isupper() for n in candidate) and not re.search(r"\d",line):
+                    people_idx.append((i,candidate))
+                else:
+                    notes.append(f"{day} · {site or 'невідомий об’єкт'}: незрозумілий рядок «{line[:100]}».")
+            seen_count=None
+            for line in part:
+                count=CREW_COUNT.search(line)
+                if count:
+                    seen_count=int(count[1]); break
+            work="; ".join(part[i].strip(" ,;") for i in desc_idx)
+            if len(clocks)==1:
+                names=[n for _, group in people_idx for n in group]
+                append_line(day,site,names,clocks[0][1],work,seen_count)
+            elif (len(clocks)==2 and site and leader and clocks[0][0]==0
+                  and people_idx and all(clocks[0][0]<i<clocks[1][0] for i,_ in people_idx)):
+                append_line(day,site,[leader],clocks[0][1],work)
+                append_line(day,site,[n for _, group in people_idx for n in group],clocks[1][1],work,seen_count)
+            else:
+                notes.append(f"{day} · {site or 'невідомий об’єкт'}: кілька проміжків, неясно кому який.")
+    if not markers:
+        notes.append("Не знайшов дату на початку рядка, наприклад 03.12.2026.")
+    seen=set()
+    for day,site,name,mins,work in rows:
+        key=(day,site,name.casefold(),mins)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f"{day} · {site} · {name} · {mins//60}:{mins%60:02}"+(f" · {work}" if work else ""))
+    return out, list(dict.fromkeys(notes))
 
 def pdf_report(month, rows):
     from reportlab.lib import colors
@@ -122,8 +240,9 @@ def run():
     pair=None if cfg("owner") else secrets.token_urlsafe(12)
     if pair:
         print("Напиши в ПРИВАТ свого бота: /pair "+pair,flush=True)
+    crew_pending=None
     def on_message(m, edited=False):
-        nonlocal pair
+        nonlocal pair, crew_pending
         chat=m["chat"]; cid=chat["id"]; private=chat["type"]=="private"
         u=m.get("from",{}); uid=str(u.get("id","")); raw=m.get("text","").strip()
         head,_,arg=raw.partition(" ")
@@ -138,8 +257,33 @@ def run():
         if private:
             if not owner or uid!=owner or edited:
                 return
+            if cmd=="/crewcheck":
+                leader=arg.strip()
+                if not leader or len(leader)>60:
+                    tell(cid,"Спочатку напиши /crewcheck ІмʼяПартяка")
+                    return
+                crew_pending=(leader,time.monotonic()+600)
+                tell(cid,"Перешли сюди один звіт партяка (текст або фото з підписом). Я покажу розбір, не змінюючи табель.")
+                return
+            if crew_pending and time.monotonic()<crew_pending[1] and not raw.startswith("/"):
+                content=m.get("text") or m.get("caption") or ""
+                if content:
+                    leader=crew_pending[0]; crew_pending=None
+                    source=m.get("forward_origin",{}).get("date",m["date"])
+                    lines,notes=preview_crew(content,leader,datetime.fromtimestamp(source,tz).date())
+                    blocks=["Попередній перегляд. У табель нічого не записано."]+lines+["Перевірити: "+n for n in notes]
+                    chunk=""
+                    for line in blocks:
+                        if chunk and len(chunk)+len(line)>3600:
+                            tell(cid,chunk); chunk=""
+                        chunk+=("\n" if chunk else "")+line[:3500]
+                    if chunk:
+                        tell(cid,chunk)
+                elif m.get("photo"):
+                    tell(cid,"На цьому фото немає текстового підпису. Перешли підпис або сам текст звіту.")
+                return
             if cmd=="/start":
-                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми.")
+                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми. /crewcheck Імʼя — пробний розбір звіту партяка.")
             elif cmd=="/review":
                 issues=db.execute("SELECT name,mid,reason FROM review JOIN workers USING(topic) ORDER BY mid DESC LIMIT 20").fetchall()
                 tell(cid,"\n".join(f"{n}: #{m} {r}" for n,m,r in issues)[:3800] or "Записів для перевірки немає.")
