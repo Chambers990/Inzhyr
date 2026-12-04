@@ -13,39 +13,122 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 DAY = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?\.?(?!\d)")
-CLOCK = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})\s*[-–—/]\s*(\d{1,2}):(\d{2})(?!\d)")
+CLOCK = re.compile(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*[-–—/]\s*(\d{1,2}):(\d{2})(?![\d:])")
 SITES = [
     (re.compile(r"\b(?:na\s+)?k[řr]e[čc]ku\b", re.I), "Na Křečku"),
     (re.compile(r"\b(?:sm[ií]chov|см[іи]хов|сихов|olow|olw|олов)\b", re.I), "Smíchov / OLOW"),
     (re.compile(r"\b(?:[čc]esk[áa]\s+spo[řr]iteln[áa]|чеська\s+спожительна)\b", re.I), "Česká spořitelna"),
+    (re.compile(r"\boloe\b", re.I), "OLOE"),
     (re.compile(r"\b(?:bohdaleck[áa]|богдалецьк[аій])\b", re.I), "Bohdalecká"),
     (re.compile(r"\b(?:hostiva[řr]|[гх]ост[іи]вар[жш]?)\b", re.I), "Hostivař"),
 ]
-def parse(raw, received):
-    d = DAY.search(raw)
-    clocks = list(CLOCK.finditer(raw))
-    if not d or not clocks:
-        return None
-    y = int(d[3]) if d[3] else received.year
-    if y < 100:
-        y += 2000
-    day = date(y, int(d[2]), int(d[1]))
-    if not d[3] and day > received and (day - received).days > 180:
-        day = day.replace(year=y-1)
-    if len(clocks) != 1:
-        raise ValueError("кілька відрізків часу")
-    h1,m1,h2,m2 = map(int, clocks[0].groups())
-    if max(h1,h2)>23 or max(m1,m2)>59:
-        raise ValueError("некоректний час")
-    minutes = h2*60+m2-h1*60-m1
-    if not 0 < minutes <= 18*60:
-        raise ValueError("час зміни треба уточнити")
-    sites = [label for pattern,label in SITES if pattern.search(raw)]
-    if not sites:
-        raise ValueError("об'єкт не розпізнано")
-    site = sites[0] if len(sites) == 1 else " + ".join(sites) + " (час не розподілено)"
-    return str(day), site, minutes
 
+MONTHS={
+    "січня":1,"лютого":2,"березня":3,"квітня":4,"травня":5,"червня":6,"липня":7,"серпня":8,"вересня":9,"жовтня":10,"листопада":11,"грудня":12,
+    "ledna":1,"února":2,"března":3,"dubna":4,"května":5,"června":6,"července":7,"srpna":8,"září":9,"října":10,"listopadu":11,"prosince":12,
+    "января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,"июля":7,"августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12,
+}
+TEXT_DATE=re.compile(r"(?<!\d)(\d{1,2})\.?\s+("+"|".join(MONTHS)+r")(?:\s+(\d{4}))?\b",re.I)
+ISO_DATE=re.compile(r"(?<![\d:])(\d{4})-(\d{2})-(\d{2})(?![\d:])")
+NUM_DATE=re.compile(r"(?<![\d:./])(\d{1,2})\s*([./])\s*(\d{1,2})(?:\s*\2\s*(\d{4}|\d{2}))?\.?(?![\d:./])")
+TIME_RANGE=re.compile(r"(?<![\d:.])((?:з|від|с|od)\s+)?(\d{1,2})(?:\s*([:.])\s*(\d{2}))?\s*(до|do|[-/–—−‑])\s*(\d{1,2})(?:\s*([:.])\s*(\d{2}))?(?![\d:]|\.\d)",re.I)
+DURATION=re.compile(r"(?<![\d.,])(\d{1,2})(?:[,.](\d{1,2}))?\s*(?:год(?:ин(?:и|а)?)?|г\.|час(?:а|ов)?|hod(?:in(?:y|a)?)?|h)\b\.?(?:\s*(\d{1,2})\s*(?:хв(?:илин(?:и|а)?)?|min(?:ut(?:y|a)?)?)\b\.?)?",re.I)
+SHIFT_WORDS=re.compile(r"\b(?:зміна|години|працював|працювали|монтаж|демонтаж|виготовлення|завезення|прийом|переробка)\b",re.I)
+EXPLICIT_SITE=re.compile(r"(?im)^\s*(?:об[’'ʼ]?єкт|объект|stavba|zakázka|🏗️?)\s*[:=]\s*([^\n]{2,100})$")
+SITE_ALIASES=[
+    (re.compile(r"\b(?:на\s+)?кречку\b", re.I), "Na Křečku"),
+    (re.compile(r"\b(?:cм|см|sm)\s*8\b", re.I), "SM8"),
+    (re.compile(r"\b(?:п[иыі]л[ьз]?[зс]ень|plzeň|plzen)\b", re.I), "Plzeň"),
+]
+def parse(raw, received, aliases=()):
+    raw=raw[:12000].replace("\u00a0"," ").replace("\u202f"," ")
+    ranges=[]
+    for m in TIME_RANGE.finditer(raw):
+        prefix,h1,sep1,a,divider,h2,sep2,b=m.groups()
+        if not (a or b or prefix or divider.lower() in ("до","do")):
+            left=raw[raw.rfind("\n",0,m.start())+1:m.start()]
+            right=raw[m.end():raw.find("\n",m.end()) if "\n" in raw[m.end():] else len(raw)]
+            if divider=="/" or (left.strip(" \t•–—-") and not NUM_DATE.search(left) and not TEXT_DATE.search(left) and not ISO_DATE.search(left)) or right.strip(" \t.!"):
+                continue
+        if not (a or b) and m.end()<len(raw) and raw[m.end()]=="/":
+            continue
+        ranges.append(m)
+    duration=list(DURATION.finditer(raw))
+    masked=list(raw)
+    for m in ranges+duration:
+        for i in range(m.start(),m.end()):
+            if masked[i]!="\n":
+                masked[i]=" "
+    date_text="".join(masked)
+    parts=[]
+    def add_date(y,month,day):
+        short=y is None
+        y=int(y) if y else received.year
+        if y<100:
+            y+=2000
+        dt=date(y,int(month),int(day))
+        if short and dt>received and (dt-received).days>180:
+            dt=dt.replace(year=y-1)
+        parts.append(dt)
+    looks_like_shift=bool(ranges or duration or SHIFT_WORDS.search(raw))
+    if not looks_like_shift:
+        return None
+    work_dates=[]
+    try:
+        for m in ISO_DATE.finditer(date_text):
+            add_date(m[1],m[2],m[3]);work_dates.append(m)
+        for m in NUM_DATE.finditer(date_text):
+            add_date(m[4],m[3],m[1]);work_dates.append(m)
+        for m in TEXT_DATE.finditer(date_text):
+            add_date(m[3],MONTHS[m[2].casefold()],m[1]);work_dates.append(m)
+    except ValueError:
+        raise ValueError("некоректна дата") from None
+    if not parts:
+        if ranges or duration:
+            raise ValueError("немає явної дати зміни")
+        return None
+    if len(set(parts))!=1:
+        raise ValueError("кілька дат в одному повідомленні")
+    if len(ranges)>1 or len(duration)>1:
+        raise ValueError("кілька проміжків або сум часу: потрібен поділ по об’єктах")
+    total=None
+    if duration:
+        h,f,m=duration[0].groups()
+        if f and m:
+            raise ValueError("незрозумілий запис загальної тривалості")
+        if m and int(m)>59:
+            raise ValueError("некоректні хвилини")
+        if f and (int(f)*60)%(10**len(f)):
+            raise ValueError("дробова тривалість не дає цілих хвилин")
+        total=int(h)*60+(int(f)*60//(10**len(f)) if f else int(m or 0))
+    if ranges:
+        _,h1,_,m1,_,h2,_,m2=ranges[0].groups()
+        h1,m1,h2,m2=(int(v or 0) for v in (h1,m1,h2,m2))
+        if h1>23 or h2>24 or max(m1,m2)>59 or (h2==24 and m2):
+            raise ValueError("некоректний час")
+        minutes=h2*60+m2-h1*60-m1
+        if minutes<=0:
+            raise ValueError("кінцевий час не пізніше за початок: перевір нічну зміну")
+        if total is not None and total!=minutes:
+            raise ValueError("час початку й кінця не збігається з написаною сумою")
+    elif total is not None:
+        minutes=total
+    else:
+        raise ValueError("не знайдено часу зміни")
+    if not 0<minutes<=18*60:
+        raise ValueError("тривалість поза діапазоном 0–18 год")
+    sites=[]
+    for pattern,label in SITES+SITE_ALIASES+list(aliases):
+        if pattern.search(raw) and label.casefold() not in {s.casefold() for s in sites}:
+            sites.append(label)
+    if not sites:
+        raise ValueError("об’єкт не розпізнано")
+    # An explicit unfamiliar site is a warning even if another object was recognised.
+    for m in EXPLICIT_SITE.finditer(raw):
+        if not any(pattern.search(m[1]) for pattern,_ in SITES+SITE_ALIASES+list(aliases)):
+            raise ValueError("незнайома назва об’єкта: "+m[1].strip()[:80])
+    site=sites[0] if len(sites)==1 else " + ".join(sites)+" (час не розподілено)"
+    return str(parts[0]),site,minutes
 
 CREW_SITES = SITES + [
     (re.compile(r"\b(?:на\s+)?кречку\b", re.I), "Na Křečku"),
@@ -68,7 +151,7 @@ def preview_crew(raw, leader, received):
     def bare(line):
         return line.strip(" \t-•🕐🕑🕒🕓⏱️🕰🧑👷👥🏗️🔧🛠🕘🕙🕚🕛🕕🕖🕗")
     def append_line(day, site, people, match, work, expected=None):
-        h1,m1,h2,m2=map(int,match.groups())
+        h1,m1,h2,m2=(int(v or 0) for v in match.groups())
         minutes=h2*60+m2-h1*60-m1
         if not site or not people or (expected is not None and len(people)!=expected) or max(h1,h2)>23 or max(m1,m2)>59 or not 0<minutes<=1080:
             notes.append(f"{day} · {site or 'об’єкт не визначено'}: потрібно звірити людей або час.")
@@ -206,7 +289,11 @@ def run():
       CREATE TABLE IF NOT EXISTS workers(topic INTEGER PRIMARY KEY,name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS shifts(mid INTEGER PRIMARY KEY,topic INTEGER,day TEXT,site TEXT,mins INTEGER);
       CREATE TABLE IF NOT EXISTS review(mid INTEGER PRIMARY KEY,topic INTEGER,reason TEXT);
+      CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
     """)
+    def aliases():
+        return [(re.compile(r"(?<!\w)"+re.escape(a)+r"(?!\w)",re.I),b)
+                for a,b in db.execute("SELECT alias,label FROM site_alias ORDER BY length(alias) DESC")]
     def cfg(k):
         row=db.execute("SELECT v FROM cfg WHERE k=?",(k,)).fetchone()
         return row[0] if row else None
@@ -283,10 +370,35 @@ def run():
                     tell(cid,"На цьому фото немає текстового підпису. Перешли підпис або сам текст звіту.")
                 return
             if cmd=="/start":
-                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми. /crewcheck Імʼя — пробний розбір звіту партяка.")
+                tell(cid,"/report 2026-12 — PDF. /csv 2026-12 — таблиця. /review — записи, що не ввійшли в суми. /crewcheck Імʼя — пробний розбір звіту партяка. /workers — усі прив’язані гілки.")
+            elif cmd=="/workers":
+                month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
+                if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
+                    tell(cid,"Формат місяця: 2026-12."); return
+                rows=db.execute("""SELECT w.name, SUM(s.mins), COUNT(s.mid)
+                  FROM workers w LEFT JOIN shifts s ON s.topic=w.topic AND substr(s.day,1,7)=?
+                  GROUP BY w.topic,w.name ORDER BY w.name""",(month,)).fetchall()
+                if not rows:
+                    tell(cid,"Ще немає прив’язаних гілок."); return
+                parts=[f"Гілки працівників · {month}"]
+                for name,mins,n in rows:
+                    status=f"{mins//60}:{mins%60:02} · записів: {n}" if n else "немає зарахованих змін"
+                    parts.append(f"{name}: {status}")
+                for start in range(0,len(parts),30):
+                    tell(cid,"\n".join(parts[start:start+30]))
+            elif cmd=="/site":
+                alias,sep,label=(p.strip() for p in arg.partition("="))
+                if not sep or not (2<=len(alias)<=60 and 2<=len(label)<=80) or "\n" in alias+label:
+                    tell(cid,"Додай назву так: /site як пишуть = Назва обʼєкта")
+                    return
+                with db:
+                    db.execute("INSERT OR REPLACE INTO site_alias VALUES (?,?)",(alias.casefold(),label))
+                tell(cid,f"Додано: «{alias}» → {label}. Старий запис перевір командою /recheck як відповідь у його гілці.")
             elif cmd=="/review":
                 issues=db.execute("SELECT name,mid,reason FROM review JOIN workers USING(topic) ORDER BY mid DESC LIMIT 20").fetchall()
-                tell(cid,"\n".join(f"{n}: #{m} {r}" for n,m,r in issues)[:3800] or "Записів для перевірки немає.")
+                group=cfg("group") or ""
+                chat_path=group[4:] if group.startswith("-100") else ""
+                tell(cid,"\n".join(f"{n}: {r}"+(f" · https://t.me/c/{chat_path}/{m}" if chat_path else f" · #{m}") for n,m,r in issues)[:3800] or "Записів для перевірки немає.")
             elif cmd in ("/report","/csv"):
                 month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
                 if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
@@ -315,6 +427,7 @@ def run():
             if group and group!=str(cid):
                 return
             save("group",cid); tell(cid,"Тестову групу прив’язано.",thread); return
+        raw=raw or m.get("caption","").strip()
         if group!=str(cid) or not thread or u.get("is_bot") or not raw:
             return
         if not edited and uid==owner and cmd=="/worker" and 0<len(arg.strip())<=60:
@@ -323,10 +436,35 @@ def run():
             tell(cid,"Тему прив’язано до: "+arg.strip(),thread); return
         if not db.execute("SELECT 1 FROM workers WHERE topic=?",(thread,)).fetchone():
             return
+        if not edited and uid==owner and cmd=="/recheck":
+            original=m.get("reply_to_message") or {}
+            content=original.get("text") or original.get("caption") or ""
+            original_thread=original.get("message_thread_id") or thread
+            if (not content or not original.get("message_id") or not original.get("date")
+                    or original_thread!=thread or original.get("chat",{}).get("id",cid)!=cid
+                    or original.get("from",{}).get("is_bot") or content.startswith("/")):
+                tell(cid,"Відповідай командою /recheck на саме повідомлення зі зміною в цій гілці.",thread)
+                return
+            try:
+                entry=parse(content,datetime.fromtimestamp(original["date"],tz).date(),aliases())
+            except ValueError as e:
+                tell(cid,"Не зараховано: "+str(e),thread)
+                return
+            if entry is None:
+                tell(cid,"Не знайшов дату або час у повідомленні.",thread)
+                return
+            mid=original["message_id"]
+            day,site,mins=entry
+            with db:
+                db.execute("DELETE FROM review WHERE mid=?",(mid,))
+                db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,day,site,mins))
+            worker=db.execute("SELECT name FROM workers WHERE topic=?",(thread,)).fetchone()[0]
+            tell(cid,f"Зараховано: {worker} · {day} · {site} · {mins//60}:{mins%60:02}",thread)
+            return
         mid=m["message_id"]
         # Handle Telegram retries and edits idempotently; keep ambiguous entries out of totals.
         try:
-            row=parse(raw,datetime.fromtimestamp(m["date"],tz).date())
+            row=parse(raw,datetime.fromtimestamp(m["date"],tz).date(),aliases())
             reason=None
         except ValueError as e:
             row=None; reason=str(e)
