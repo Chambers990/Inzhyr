@@ -461,6 +461,9 @@ def run():
       CREATE TABLE IF NOT EXISTS personal_log(mid INTEGER PRIMARY KEY,day TEXT NOT NULL,place TEXT NOT NULL,mins INTEGER,note TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS manual_team(mid TEXT,line INTEGER,day TEXT,name TEXT,norm_name TEXT,site TEXT,mins INTEGER,note TEXT,start INTEGER,end INTEGER,PRIMARY KEY(mid,line));
       CREATE TABLE IF NOT EXISTS manual_team_notes(mid TEXT,line INTEGER,day TEXT,note TEXT,PRIMARY KEY(mid,line));
+      CREATE TABLE IF NOT EXISTS timing_sources(mid INTEGER PRIMARY KEY,topic INTEGER NOT NULL,day TEXT NOT NULL,sent_day TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS timing_sources_topic_day ON timing_sources(topic,day);
+      CREATE TABLE IF NOT EXISTS timing_alerts(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS manual_team_day_person ON manual_team(day,norm_name);
     """)
     def aliases():
@@ -499,6 +502,58 @@ def run():
     pair=None if cfg("owner") else secrets.token_urlsafe(12)
     if pair:
         print("Напиши в ПРИВАТ свого бота: /pair "+pair,flush=True)
+    if not cfg("timing_since"):
+        save("timing_since",int(time.time()))
+    timing_since=int(cfg("timing_since"))
+    first_work_day=datetime.fromtimestamp(timing_since,tz).date().isoformat()
+    def late_days(topic):
+        return dict(db.execute("SELECT day,MIN(sent_day) FROM timing_sources WHERE topic=? GROUP BY day HAVING MIN(sent_day)>day ORDER BY day",(topic,)))
+    def enqueue_timing(body):
+        db.execute("INSERT INTO timing_alerts(body) VALUES (?)",(body,))
+    def register_timing(topic, msg, work_day):
+        # Called inside the same transaction as saving or correcting the shift.
+        ts=msg.get("date",0)
+        if ts<timing_since or msg.get("forward_origin") or msg.get("forward_date") or msg.get("sender_chat"):
+            return
+        sender=msg.get("from",{}).get("id")
+        if not sender or str(sender)==cfg("owner"):
+            return
+        mid=msg["message_id"]
+        old=db.execute("SELECT day FROM timing_sources WHERE mid=?",(mid,)).fetchone()
+        sent_day=datetime.fromtimestamp(ts,tz).date().isoformat()
+        eligible=bool(work_day and first_work_day<=work_day<=sent_day)
+        if old is None and not eligible:
+            return
+        before=late_days(topic)
+        if eligible:
+            db.execute("INSERT OR REPLACE INTO timing_sources VALUES (?,?,?,?)",(mid,topic,work_day,sent_day))
+        else:
+            db.execute("DELETE FROM timing_sources WHERE mid=?",(mid,))
+        after=late_days(topic)
+        added=sorted(after.keys()-before.keys())
+        removed=sorted(before.keys()-after.keys())
+        if not added and not removed:
+            return
+        name=db.execute("SELECT name FROM workers WHERE topic=?",(topic,)).fetchone()[0]
+        stamp=lambda d:date.fromisoformat(d).strftime("%d.%m.%Y")
+        for day in added:
+            enqueue_timing(f"⏰ Запізнілий звіт: {name}\nЗміна: {stamp(day)} · надіслано: {stamp(after[day])}\nЗапізнень: {len(after)}")
+        for day in removed:
+            enqueue_timing(f"Уточнення: {name} · {stamp(day)} більше не в списку запізнень. Зараз: {len(after)}.")
+        if len(before)<3<=len(after):
+            enqueue_timing(f"⚠️ 3 запізнення — {name}.")
+    def flush_timing():
+        owner=cfg("owner")
+        if not owner:
+            return
+        for key,body in db.execute("SELECT id,body FROM timing_alerts ORDER BY id LIMIT 20").fetchall():
+            try:
+                tell(int(owner),body)
+            except Exception:
+                # A temporary Telegram delivery issue must not block timesheet intake.
+                return
+            with db:
+                db.execute("DELETE FROM timing_alerts WHERE id=?",(key,))
     crew_pending=None
     def on_message(m, edited=False):
         nonlocal pair, crew_pending
@@ -535,6 +590,16 @@ def run():
                 tell(cid,f"Мій журнал: {d} · {site} · {h}. Табель хлопців не змінено.")
                 return
             if edited:
+                return
+            if cmd=="/late":
+                counts=db.execute("""
+                  SELECT w.name,COUNT(*) AS n FROM (
+                    SELECT topic,day FROM timing_sources GROUP BY topic,day HAVING MIN(sent_day)>day
+                  ) s JOIN workers w ON s.topic=w.topic
+                  GROUP BY s.topic ORDER BY n DESC,w.name
+                """).fetchall()
+                title="Запізнілі звіти Tiamat · з "+date.fromisoformat(first_work_day).strftime("%d.%m.%Y")
+                tell(cid,(title+"\n"+"\n".join(f"{name}: {n}" for name,n in counts))[:3900] if counts else title+"\nПоки немає.")
                 return
             if cmd=="/myreport":
                 month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
@@ -726,6 +791,7 @@ def run():
             with db:
                 db.execute("DELETE FROM review WHERE mid=?",(mid,))
                 db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,day,site,mins))
+                register_timing(thread,original,day)
             worker=db.execute("SELECT name FROM workers WHERE topic=?",(thread,)).fetchone()[0]
             tell(cid,f"Зараховано: {worker} · {day} · {site} · {mins//60}:{mins%60:02}",thread)
             return
@@ -749,9 +815,11 @@ def run():
                 existing=db.execute("SELECT 1 FROM review WHERE mid=?",(mid,)).fetchone()
                 if reason or removed or existing:
                     db.execute("INSERT OR REPLACE INTO review VALUES (?,?,?)",(mid,thread,reason or "запис відредаговано, не знайдено дату або час"))
+            register_timing(thread,m,row[0] if row else None)
     offset=int(cfg("offset") or 0)
     while True:
         try:
+            flush_timing()
             batch=api("getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message","edited_message"]})
             for item in batch:
                 is_edit="edited_message" in item
