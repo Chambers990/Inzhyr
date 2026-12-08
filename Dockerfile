@@ -94,6 +94,24 @@ def reported_site(masked, date_matches, time_matches, aliases=()):
         site = site[:179].rstrip()+"…"
     return site + suffix
 
+def unreadable_report_reason(raw):
+    # Check report-like layouts only; leave ordinary conversation alone.
+    header, sep, body = raw.partition("\n")
+    header = header.strip(" \t📅📆🗓️•-–—:")
+    date_start = next((match for pattern in (ISO_DATE, NUM_DATE, TEXT_DATE)
+                       if (match := pattern.match(header))), None)
+    if date_start:
+        tail = header[date_start.end():].strip(" \t:;|•—–-")
+        if re.fullmatch(r"(?:вих\.?|вихідний|выходной|volno)\s*[.!]?",(tail+" "+body).strip(),re.I):
+            return None
+        if not tail and sep and body.strip():
+            return "не знайдено часу зміни"
+        if re.match(r"\d{1,2}(?::[0-9]{0,2})?\s*[-–—]",tail):
+            return "не знайдено часу зміни"
+    if (SHIFT_WORDS.search(raw) or WORK_START.search(raw)) and TIME_RANGE.search(raw):
+        return "немає явної дати зміни"
+    return None
+
 def parse(raw, received, aliases=()):
     raw=raw[:12000].replace("\u00a0"," ").replace("\u202f"," ")
     ranges=[]
@@ -512,6 +530,7 @@ def run():
       CREATE TABLE IF NOT EXISTS workers(topic INTEGER PRIMARY KEY,name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS shifts(mid INTEGER PRIMARY KEY,topic INTEGER,day TEXT,site TEXT,mins INTEGER);
       CREATE TABLE IF NOT EXISTS review(mid INTEGER PRIMARY KEY,topic INTEGER,reason TEXT);
+      CREATE TABLE IF NOT EXISTS review_notices(mid INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS shift_source(mid INTEGER PRIMARY KEY,raw TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_log(mid INTEGER PRIMARY KEY,day TEXT NOT NULL,place TEXT NOT NULL,mins INTEGER,note TEXT NOT NULL);
@@ -610,6 +629,24 @@ def run():
                 return
             with db:
                 db.execute("DELETE FROM timing_alerts WHERE id=?",(key,))
+    def flush_review_notices():
+        owner=cfg("owner")
+        if not owner:
+            return
+        pending=db.execute("""SELECT n.mid,n.group_id,w.name,r.reason FROM review_notices n
+          JOIN review r USING(mid) JOIN workers w USING(topic)
+          WHERE n.sent=0 ORDER BY n.mid LIMIT 20""").fetchall()
+        for mid,group_id,name,reason in pending:
+            group_id=str(group_id)
+            link=f"\nЗапис: https://t.me/c/{group_id[4:]}/{mid}" if group_id.startswith("-100") else ""
+            body=f"⚠️ Не зараховано звіт Tiamat: {name}\nПричина: {reason}.{link}"
+            try:
+                tell(int(owner),body)
+            except Exception:
+                # The review row remains available; try delivery again on the next poll.
+                return
+            with db:
+                db.execute("UPDATE review_notices SET sent=1 WHERE mid=?",(mid,))
     crew_pending=None
     def on_message(m, edited=False):
         nonlocal pair, crew_pending
@@ -734,6 +771,14 @@ def run():
                 with db:
                     db.execute("INSERT OR REPLACE INTO site_alias VALUES (?,?)",(alias.casefold(),label))
                 tell(cid,f"Додано: «{alias}» → {label}. Старий запис перевір командою /recheck як відповідь у його гілці.")
+            elif cmd=="/dismissreview":
+                value=arg.strip()
+                if not re.fullmatch(r"[1-9]\d{0,14}",value):
+                    tell(cid,"Формат: /dismissreview НОМЕР. Номер є в кінці посилання у /review.")
+                    return
+                with db:
+                    removed=db.execute("DELETE FROM review WHERE mid=?",(int(value),)).rowcount
+                tell(cid,"Прибрав повідомлення зі списку /review. Години в табелі не змінено." if removed else "Цього повідомлення вже немає у /review. Години не змінено.")
             elif cmd=="/review":
                 issues=db.execute("SELECT name,mid,reason FROM review JOIN workers USING(topic) ORDER BY mid DESC LIMIT 20").fetchall()
                 group=cfg("group") or ""
@@ -864,6 +909,8 @@ def run():
             reason=None
         except ValueError as e:
             row=None; reason=str(e)
+        if row is None and not reason:
+            reason=unreadable_report_reason(raw)
         if row is None and not reason and not edited:
             return
         with db:
@@ -876,11 +923,15 @@ def run():
                 db.execute("DELETE FROM shift_source WHERE mid=?",(mid,))
                 existing=db.execute("SELECT 1 FROM review WHERE mid=?",(mid,)).fetchone()
                 if reason or removed or existing:
-                    db.execute("INSERT OR REPLACE INTO review VALUES (?,?,?)",(mid,thread,reason or "запис відредаговано, не знайдено дату або час"))
+                    actual_reason=reason or "запис відредаговано, не знайдено дату або час"
+                    db.execute("INSERT OR REPLACE INTO review VALUES (?,?,?)",(mid,thread,actual_reason))
+                    if reason or removed:
+                        db.execute("INSERT OR IGNORE INTO review_notices(mid,group_id) VALUES (?,?)",(mid,cid))
             register_timing(thread,m,row[0] if row else None)
     offset=int(cfg("offset") or 0)
     while True:
         try:
+            flush_review_notices()
             flush_timing()
             batch=api("getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message","edited_message"]})
             for item in batch:
