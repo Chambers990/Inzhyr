@@ -40,6 +40,60 @@ SITE_ALIASES=[
     (re.compile(r"\b(?:cм|см|sm)\s*8\b", re.I), "SM8"),
     (re.compile(r"\b(?:п[иыі]л[ьз]?[зс]ень|plzeň|plzen)\b", re.I), "Plzeň"),
 ]
+SITE_FIELD = re.compile(r"^\s*(?:об[’'ʼ]?єкт|объект|stavba|zakázka|🏗️?)\s*[:=]\s*(.*)$", re.I)
+WORK_START = re.compile(
+    r"(?<!\w)(?:монтаж\w*|демонтаж\w*|виготов\w*|підготов\w*|завез\w*|"
+    r"перероб\w*|вертан\w*|свердл\w*|прочищ\w*|розвантаж\w*|"
+    r"монта[жш]\w*|работ\w*|montáž\w*|demontáž\w*|výroba|oprava)\b", re.I)
+SITE_EMPTY = "Об’єкт не вказано"
+
+def reported_site(masked, date_matches, time_matches, aliases=()):
+    """Keep written site labels; never reject valid hours for an unfamiliar site."""
+    for match in date_matches:
+        for i in range(match.start(), match.end()):
+            if masked[i] != "\n":
+                masked[i] = " "
+    labels = []
+    markers = tuple(m.start() for m in time_matches)
+    offset = 0
+    for line in "".join(masked).split("\n"):
+        on_hours_line = any(offset <= i < offset+len(line) for i in markers)
+        offset += len(line)+1
+        value = line.strip(" \t./,;:|•—–-")
+        field = SITE_FIELD.match(value)
+        if field:
+            value = field[1].strip()
+        # A leading work verb is a description, not a site. Do not lose qualifiers like (C) and 4NP.
+        work = WORK_START.search(value)
+        if work and not field:
+            if work.start() == 0:
+                continue
+            before = re.sub(r"[\s.{}\[(|,/;:•—–-]+$", "", value[:work.start()])
+            if before:
+                value = before
+        if not any(ch.isalpha() for ch in value):
+            continue
+        if re.fullmatch(r"(?:зміна|години|робота|час|звіт|hodiny|práce|працював|працювали)\s*[:.]?",value,re.I):
+            continue
+        labels.append((2 if field else 1 if on_hours_line else 0, value))
+    if not labels:
+        return SITE_EMPTY
+    # Prefer the explicit field, then a label next to the shift, then separate labels.
+    top = max(rank for rank,_ in labels)
+    recognized = [(p,name) for p,name in SITES+SITE_ALIASES+list(aliases)]
+    chosen = []
+    for rank,value in labels:
+        if rank == top or (top == 1 and rank == 0 and any(p.search(value) for p,_ in recognized)):
+            if value.casefold() not in {v.casefold() for v in chosen}:
+                chosen.append(value)
+    names = {name.casefold() for p,name in recognized if any(p.search(v) for v in chosen)}
+    site = " + ".join(chosen)
+    multiple = len(chosen)>1 or len(names)>1 or any(re.search(r"\s+\+\s+", v) for v in chosen)
+    suffix = " (час не розподілено)" if multiple else ""
+    if len(site) > 180:
+        site = site[:179].rstrip()+"…"
+    return site + suffix
+
 def parse(raw, received, aliases=()):
     raw=raw[:12000].replace("\u00a0"," ").replace("\u202f"," ")
     ranges=[]
@@ -117,18 +171,9 @@ def parse(raw, received, aliases=()):
         raise ValueError("не знайдено часу зміни")
     if not 0<minutes<=18*60:
         raise ValueError("тривалість поза діапазоном 0–18 год")
-    sites=[]
-    for pattern,label in SITES+SITE_ALIASES+list(aliases):
-        if pattern.search(raw) and label.casefold() not in {s.casefold() for s in sites}:
-            sites.append(label)
-    if not sites:
-        raise ValueError("об’єкт не розпізнано")
-    # An explicit unfamiliar site is a warning even if another object was recognised.
-    for m in EXPLICIT_SITE.finditer(raw):
-        if not any(pattern.search(m[1]) for pattern,_ in SITES+SITE_ALIASES+list(aliases)):
-            raise ValueError("незнайома назва об’єкта: "+m[1].strip()[:80])
-    site=sites[0] if len(sites)==1 else " + ".join(sites)+" (час не розподілено)"
+    site=reported_site(masked, work_dates, ranges+duration, aliases)
     return str(parts[0]),site,minutes
+
 
 CREW_SITES = SITES + [
     (re.compile(r"\b(?:на\s+)?кречку\b", re.I), "Na Křečku"),
@@ -244,7 +289,7 @@ def preview_crew(raw, leader, received):
         out.append(f"{day} · {site} · {name} · {mins//60}:{mins%60:02}"+(f" · {work}" if work else ""))
     return out, list(dict.fromkeys(notes))
 
-def pdf_report(month, rows):
+def pdf_report(month, rows, originals=()):
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.pdfbase import pdfmetrics
@@ -268,7 +313,17 @@ def pdf_report(month, rows):
         t=Table([[wrap(c) for c in r] for r in data],colWidths=widths,repeatRows=1)
         t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dce8f4")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f3f5f7")])]))
         return t
-    SimpleDocTemplate(out).build([Paragraph(f"Табель · {month}",styles["Heading1"]),table([["Працівник","Разом (год:хв)"]]+[[n,hrs(m)] for n,m in sorted(totals.items())],[300,120]),Spacer(1,18),table([["Працівник","Дата","Об’єкт","Год:хв"]]+[[n,d,s,hrs(m)] for n,d,s,m in rows],[130,85,155,50])])
+    story=[Paragraph(f"Табель · {month}",styles["Heading1"]),table([["Працівник","Разом (год:хв)"]]+[[n,hrs(m)] for n,m in sorted(totals.items())],[300,120]),Spacer(1,18),table([["Працівник","Дата","Об’єкт","Год:хв"]]+[[n,d,s,hrs(m)] for n,d,s,m in rows],[130,85,155,50])]
+    if originals:
+        from reportlab.platypus import PageBreak
+        from reportlab.lib.styles import ParagraphStyle
+        header=ParagraphStyle("OriginalHeader",parent=styles["BodyText"],keepWithNext=True,spaceBefore=9,spaceAfter=3)
+        story.extend([PageBreak(),Paragraph("Оригінальні записи працівників",styles["Heading1"])])
+        for name,day,raw in originals:
+            story.append(Paragraph(escape(f"{name} · {day}"),header))
+            message=escape(raw).replace("\r\n","\n").replace("\r","\n").replace("\n","<br/>")
+            story.append(Paragraph(message,styles["BodyText"]))
+    SimpleDocTemplate(out).build(story)
     return out.getvalue()
 
 
@@ -457,6 +512,7 @@ def run():
       CREATE TABLE IF NOT EXISTS workers(topic INTEGER PRIMARY KEY,name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS shifts(mid INTEGER PRIMARY KEY,topic INTEGER,day TEXT,site TEXT,mins INTEGER);
       CREATE TABLE IF NOT EXISTS review(mid INTEGER PRIMARY KEY,topic INTEGER,reason TEXT);
+      CREATE TABLE IF NOT EXISTS shift_source(mid INTEGER PRIMARY KEY,raw TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_log(mid INTEGER PRIMARY KEY,day TEXT NOT NULL,place TEXT NOT NULL,mins INTEGER,note TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS manual_team(mid TEXT,line INTEGER,day TEXT,name TEXT,norm_name TEXT,site TEXT,mins INTEGER,note TEXT,start INTEGER,end INTEGER,PRIMARY KEY(mid,line));
@@ -687,21 +743,24 @@ def run():
                 month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
                 if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
                     tell(cid,"Формат місяця: 2026-12."); return
-                rows=db.execute("SELECT name,day,site,mins FROM shifts JOIN workers USING(topic) WHERE substr(day,1,7)=? ORDER BY name,day,mid",(month,)).fetchall()
+                data=db.execute("""SELECT name,day,site,mins,shift_source.raw
+                    FROM shifts JOIN workers USING(topic) LEFT JOIN shift_source USING(mid)
+                    WHERE substr(day,1,7)=? ORDER BY name,day,mid""",(month,)).fetchall()
+                rows=[(n,d,site,mins) for n,d,site,mins,_ in data]
                 if not rows:
                     tell(cid,"За цей місяць підтверджених записів немає."); return
                 if cmd=="/report":
                     try:
-                        blob=pdf_report(month,rows)
+                        blob=pdf_report(month,rows,[(n,d,raw) for n,d,_,_,raw in data if raw])
                     except (ImportError,RuntimeError):
                         tell(cid,"Для PDF встанови reportlab і шрифт Arial або DejaVu Sans. Таблицю можна отримати через /csv."); return
                     document(cid,f"timesheet-{month}.pdf",blob,"application/pdf")
                 else:
                     s=io.StringIO(); w=csv.writer(s,delimiter=";")
-                    safe=lambda x: "'"+x if x.startswith(("=","+","-","@","\t","\r")) else x
-                    w.writerow(["Працівник","Дата","Об’єкт","Години","Хвилини"])
-                    for n,d,site,mins in rows:
-                        w.writerow([safe(n),d,site,str(round(mins/60,4)).replace(".",","),mins])
+                    safe=lambda x: "'"+x if x.startswith(("\t","\r","\n")) or x.lstrip().startswith(("=","+","-","@")) else x
+                    w.writerow(["Працівник","Дата","Об’єкт","Години","Хвилини","Оригінальний запис"])
+                    for n,d,site,mins,source in data:
+                        w.writerow([safe(n),d,safe(site),str(round(mins/60,4)).replace(".",","),mins,safe(source or "")])
                     document(cid,f"timesheet-{month}.csv",s.getvalue().encode("utf-8-sig"),"text/csv")
             return
         if chat["type"] not in ("group","supergroup") or not owner:
@@ -791,6 +850,7 @@ def run():
             with db:
                 db.execute("DELETE FROM review WHERE mid=?",(mid,))
                 db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,day,site,mins))
+                db.execute("INSERT OR REPLACE INTO shift_source VALUES (?,?)",(mid,content))
                 register_timing(thread,original,day)
             worker=db.execute("SELECT name FROM workers WHERE topic=?",(thread,)).fetchone()[0]
             tell(cid,f"Зараховано: {worker} · {day} · {site} · {mins//60}:{mins%60:02}",thread)
@@ -810,8 +870,10 @@ def run():
             if row:
                 db.execute("DELETE FROM review WHERE mid=?",(mid,))
                 db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,*row))
+                db.execute("INSERT OR REPLACE INTO shift_source VALUES (?,?)",(mid,raw))
             else:
                 removed=db.execute("DELETE FROM shifts WHERE mid=?",(mid,)).rowcount
+                db.execute("DELETE FROM shift_source WHERE mid=?",(mid,))
                 existing=db.execute("SELECT 1 FROM review WHERE mid=?",(mid,)).fetchone()
                 if reason or removed or existing:
                     db.execute("INSERT OR REPLACE INTO review VALUES (?,?,?)",(mid,thread,reason or "запис відредаговано, не знайдено дату або час"))
