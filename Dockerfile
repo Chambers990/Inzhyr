@@ -2,12 +2,12 @@
 FROM python:3.12-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir reportlab==4.4.9 tzdata
+RUN pip install --no-cache-dir reportlab==4.4.9 tzdata openpyxl==3.1.5
 COPY <<'TIAMAT_APP' /app/tiamat_bot.py
 #!/usr/bin/env python3
 """Telegram test bot: local storage, one bound group, owner-only reports."""
 import csv, io, json, os, re, secrets, sqlite3, sys, time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -512,6 +512,110 @@ def manual_team_pdf(month,rows,day_notes=()):
     SimpleDocTemplate(out).build(story)
     return out.getvalue()
 
+WEEKLY_HOUR=13
+XLSX_MIME="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+def week_bounds(day):
+    monday=day-timedelta(days=day.weekday())
+    return monday,monday+timedelta(days=6)
+
+def latest_week_due(now):
+    _,sunday=week_bounds(now.date())
+    if now.date()<sunday or now.hour<WEEKLY_HOUR:
+        sunday-=timedelta(days=7)
+    return sunday
+
+def weekly_xlsx(kind,monday,sunday,details,notes=()):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    wb=Workbook()
+    summary=wb.active
+    summary.title="Підсумок"
+    detail=wb.create_sheet("Записи")
+    duration="[h]:mm"
+    title="Tiamat · записи хлопців" if kind=="team" else "Години бійців · твої записи"
+    interval=f"{monday:%d.%m.%Y} – {sunday:%d.%m.%Y}"
+
+    def put(sheet,row,values):
+        for col,val in enumerate(values,1):
+            cell=sheet.cell(row,col)
+            if isinstance(val,str):
+                cell.value=ILLEGAL_CHARACTERS_RE.sub("",val)
+                cell.data_type="s" # Worker text is data, never an Excel formula.
+            else:
+                cell.value=val
+            cell.font=Font(name="Arial",size=10)
+            cell.alignment=Alignment(vertical="top",wrap_text=True)
+
+    def layout(sheet,headers,widths):
+        put(sheet,1,(title,))
+        sheet["A1"].font=Font(name="Arial",size=14,bold=True,color="17365D")
+        put(sheet,2,(interval,))
+        put(sheet,4,headers)
+        for col,width in enumerate(widths,1):
+            sheet.column_dimensions[get_column_letter(col)].width=width
+            h=sheet.cell(4,col)
+            h.font=Font(name="Arial",size=10,color="FFFFFF",bold=True)
+            h.fill=PatternFill("solid",fgColor="17365D")
+        sheet.freeze_panes="A5"
+
+    layout(summary,("Працівник","Разом, год:хв"),(36,20))
+    layout(detail,("Дата","Працівник","Об’єкт","Год:хв",
+                   "Оригінальний текст" if kind=="team" else "Робота / примітка"),
+           (15,32,34,13,75))
+    totals={}
+    for i,(day,name,site,mins,raw) in enumerate(details,5):
+        old=totals.setdefault(name.casefold(),[name,0])
+        old[1]+=mins or 0
+        put(detail,i,(date.fromisoformat(day),name,site,
+                      mins/1440 if mins is not None else None,raw or ""))
+        detail.cell(i,1).number_format="dd.mm.yyyy"
+        detail.cell(i,4).number_format=duration
+        if raw:
+            detail.row_dimensions[i].height=min(160,15*max(2,sum(1+len(line)//68 for line in raw.splitlines())))
+    if details:
+        detail.auto_filter.ref=f"A4:E{4+len(details)}"
+    else:
+        put(detail,5,("Немає записів за цей тиждень.",))
+    for i,(name,mins) in enumerate(sorted(totals.values(),key=lambda x:x[0].casefold()),5):
+        put(summary,i,(name,mins/1440))
+        summary.cell(i,2).number_format=duration
+    row=5+len(totals)
+    put(summary,row,("Усього",sum(item[1] for item in totals.values())/1440))
+    summary.cell(row,2).number_format=duration
+    for cell in summary[row][:2]:
+        cell.font=Font(name="Arial",size=10,bold=True)
+    if kind=="manual":
+        sn=wb.create_sheet("Спільні примітки")
+        layout(sn,("Дата","Примітка"),(15,86))
+        for i,(day,note) in enumerate(notes,5):
+            put(sn,i,(date.fromisoformat(day),note))
+            sn.cell(i,1).number_format="dd.mm.yyyy"
+            sn.row_dimensions[i].height=min(160,15*max(2,sum(1+len(line)//75 for line in note.splitlines())))
+        if not notes:
+            put(sn,5,("Немає спільних приміток.",))
+    out=io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+def weekly_blob(db,kind,sunday):
+    monday=sunday-timedelta(days=6)
+    window=(monday.isoformat(),sunday.isoformat())
+    if kind=="team":
+        rows=db.execute("""SELECT s.day,w.name,s.site,s.mins,COALESCE(o.raw,'')
+          FROM shifts s JOIN workers w USING(topic) LEFT JOIN shift_source o USING(mid)
+          WHERE s.day BETWEEN ? AND ? ORDER BY s.day,w.name,s.mid""",window).fetchall()
+        notes=[]
+    else:
+        rows=db.execute("""SELECT day,name,site,mins,note FROM manual_team
+          WHERE day BETWEEN ? AND ? ORDER BY day,norm_name,start,mid,line""",window).fetchall()
+        notes=db.execute("""SELECT day,note FROM manual_team_notes WHERE day BETWEEN ? AND ?
+          ORDER BY day,mid,line""",window).fetchall()
+    name=("tiamat" if kind=="team" else "moyi-zapysy")+f"-{monday}_{sunday}.xlsx"
+    return name,weekly_xlsx(kind,monday,sunday,rows,notes)
+
 def run():
     from zoneinfo import ZoneInfo
     tz=ZoneInfo("Europe/Prague")
@@ -530,6 +634,7 @@ def run():
       CREATE TABLE IF NOT EXISTS workers(topic INTEGER PRIMARY KEY,name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS shifts(mid INTEGER PRIMARY KEY,topic INTEGER,day TEXT,site TEXT,mins INTEGER);
       CREATE TABLE IF NOT EXISTS review(mid INTEGER PRIMARY KEY,topic INTEGER,reason TEXT);
+      CREATE TABLE IF NOT EXISTS weekly_sent(sunday TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(sunday,kind));
       CREATE TABLE IF NOT EXISTS review_notices(mid INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS shift_source(mid INTEGER PRIMARY KEY,raw TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
@@ -647,6 +752,39 @@ def run():
                 return
             with db:
                 db.execute("UPDATE review_notices SET sent=1 WHERE mid=?",(mid,))
+    weekly_retry_at=0
+    def send_week_file(owner,kind,sunday):
+        name,blob=weekly_blob(db,kind,sunday)
+        document(int(owner),name,blob,XLSX_MIME)
+    def flush_weekly():
+        nonlocal weekly_retry_at
+        owner=cfg("owner")
+        if not owner or time.monotonic()<weekly_retry_at:
+            return
+        now=datetime.now(tz)
+        target=latest_week_due(now)
+        cursor=cfg("weekly_pending_sunday")
+        if not cursor:
+            save("weekly_pending_sunday",week_bounds(now.date())[1])
+            cursor=cfg("weekly_pending_sunday")
+        sunday=date.fromisoformat(cursor)
+        if sunday>target:
+            return
+        done={r[0] for r in db.execute("SELECT kind FROM weekly_sent WHERE sunday=?",(cursor,))}
+        for kind in ("manual","team"):
+            if kind in done:
+                continue
+            try:
+                send_week_file(owner,kind,sunday)
+            except Exception:
+                weekly_retry_at=time.monotonic()+120
+                print("Щотижневий Excel: відправлення не вдалося, повторимо.",file=sys.stderr,flush=True)
+                continue
+            with db:
+                db.execute("INSERT OR IGNORE INTO weekly_sent VALUES (?,?)",(cursor,kind))
+            done.add(kind)
+        if len(done)==2:
+            save("weekly_pending_sunday",sunday+timedelta(days=7))
     crew_pending=None
     def on_message(m, edited=False):
         nonlocal pair, crew_pending
@@ -683,6 +821,16 @@ def run():
                 tell(cid,f"Мій журнал: {d} · {site} · {h}. Табель хлопців не змінено.")
                 return
             if edited:
+                return
+            if cmd=="/weekly":
+                try:
+                    day=date.fromisoformat(arg.strip()) if arg.strip() else datetime.now(tz).date()
+                except ValueError:
+                    tell(cid,"Формат: /weekly 2026-12-13 (будь-яка дата потрібного тижня).")
+                    return
+                _,sunday=week_bounds(day)
+                for kind in ("manual","team"):
+                    send_week_file(owner,kind,sunday)
                 return
             if cmd=="/late":
                 counts=db.execute("""
@@ -931,6 +1079,7 @@ def run():
     offset=int(cfg("offset") or 0)
     while True:
         try:
+            flush_weekly()
             flush_review_notices()
             flush_timing()
             batch=api("getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message","edited_message"]})
