@@ -307,6 +307,69 @@ def preview_crew(raw, leader, received):
         out.append(f"{day} · {site} · {name} · {mins//60}:{mins%60:02}"+(f" · {work}" if work else ""))
     return out, list(dict.fromkeys(notes))
 
+def parse_worker(raw,received,aliases=()):
+    """Keep normal reports unchanged; split only clear, dated blocks with clock ranges."""
+    try:
+        item=parse(raw,received,aliases)
+        return (item,[]) if item else None
+    except ValueError as exc:
+        if not str(exc).startswith("кілька проміжків"):
+            raise
+        initial=exc
+    clean=raw[:12000].replace("\u00a0"," ").replace("\u202f"," ")
+    stamp,sep,body=clean.partition("\n")
+    stamp=stamp.strip(" \t📅📆🗓️•-–—:")
+    if not sep or not any(p.fullmatch(stamp) for p in (ISO_DATE,NUM_DATE,TEXT_DATE)):
+        raise initial
+    marks=[]
+    lines=body.splitlines()
+    for i,line in enumerate(lines):
+        ranges=list(TIME_RANGE.finditer(line))
+        if not ranges:
+            continue
+        if len(ranges)!=1:
+            raise initial
+        marks.append((i,ranges[0],line))
+    if not 2<=len(marks)<=8:
+        raise initial
+    full_lines=all(not (line[:m.start()]+line[m.end():]).strip(" \t•|,.;:–—-") for _,m,line in marks)
+    if full_lines:
+        starts_first=not any(line.strip() for line in lines[:marks[0][0]])
+        if starts_first:
+            groups=[lines[i:marks[j+1][0] if j+1<len(marks) else len(lines)] for j,(i,_,_) in enumerate(marks)]
+        else:
+            if any(line.strip() for line in lines[marks[-1][0]+1:]):
+                raise initial
+            groups=[lines[(marks[j-1][0]+1 if j else 0):i+1] for j,(i,_,_) in enumerate(marks)]
+    else:
+        if any(not (line[:m.start()]+line[m.end():]).strip(" \t•|,.;:–—-") for _,m,line in marks):
+            raise initial
+        if any(line.strip() for line in lines[:marks[0][0]]):
+            raise initial
+        groups=[lines[i:marks[j+1][0] if j+1<len(marks) else len(lines)] for j,(i,_,_) in enumerate(marks)]
+    parts=[]
+    last_end=-1
+    for (_,m,_),lines_for_site in zip(marks,groups):
+        _,h1,_,m1,_,h2,_,m2=m.groups()
+        h1,m1,h2,m2=(int(v or 0) for v in (h1,m1,h2,m2))
+        if h1>23 or h2>24 or max(m1,m2)>59 or (h2==24 and m2):
+            raise ValueError("некоректний час в одному з проміжків")
+        a,b=h1*60+m1,h2*60+m2
+        if a<last_end:
+            raise ValueError("проміжки часу перетинаються або записані не по порядку")
+        if b<=a:
+            raise ValueError("кінцевий час не пізніше за початок в одному з проміжків")
+        row=parse(stamp+"\n"+"\n".join(lines_for_site),received,aliases)
+        if not row or row[2]!=b-a or row[1]==SITE_EMPTY or row[1].endswith(" (час не розподілено)"):
+            raise initial
+        parts.append((row[0],row[1],row[2]))
+        last_end=b
+    if len({day for day,_,_ in parts})!=1 or sum(x[2] for x in parts)>18*60:
+        raise ValueError("перевір дату або загальну тривалість зміни")
+    sites=list(dict.fromkeys(x[1] for x in parts))
+    return (parts[0][0]," + ".join(sites),sum(x[2] for x in parts)),parts
+
+
 def pdf_report(month, rows, originals=()):
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet
@@ -604,9 +667,9 @@ def weekly_blob(db,kind,sunday):
     monday=sunday-timedelta(days=6)
     window=(monday.isoformat(),sunday.isoformat())
     if kind=="team":
-        rows=db.execute("""SELECT s.day,w.name,s.site,s.mins,COALESCE(o.raw,'')
-          FROM shifts s JOIN workers w USING(topic) LEFT JOIN shift_source o USING(mid)
-          WHERE s.day BETWEEN ? AND ? ORDER BY s.day,w.name,s.mid""",window).fetchall()
+        rows=db.execute("""SELECT s.day,w.name,s.site,s.mins,COALESCE(s.raw,'')
+          FROM worker_report_rows s JOIN workers w USING(topic)
+          WHERE s.day BETWEEN ? AND ? ORDER BY s.day,w.name,s.mid,s.part""",window).fetchall()
         notes=[]
     else:
         rows=db.execute("""SELECT day,name,site,mins,note FROM manual_team
@@ -637,6 +700,14 @@ def run():
       CREATE TABLE IF NOT EXISTS weekly_sent(sunday TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(sunday,kind));
       CREATE TABLE IF NOT EXISTS review_notices(mid INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS shift_source(mid INTEGER PRIMARY KEY,raw TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS shift_segments(mid INTEGER NOT NULL,part INTEGER NOT NULL,site TEXT NOT NULL,mins INTEGER NOT NULL,PRIMARY KEY(mid,part));
+      CREATE VIEW IF NOT EXISTS worker_report_rows AS
+        SELECT s.mid,s.topic,s.day,s.site,s.mins,o.raw,0 AS part
+          FROM shifts s LEFT JOIN shift_source o USING(mid)
+          WHERE NOT EXISTS (SELECT 1 FROM shift_segments p WHERE p.mid=s.mid)
+        UNION ALL
+        SELECT s.mid,s.topic,s.day,p.site,p.mins,CASE WHEN p.part=1 THEN o.raw ELSE NULL END,p.part
+          FROM shifts s JOIN shift_segments p USING(mid) LEFT JOIN shift_source o USING(mid);
       CREATE TABLE IF NOT EXISTS site_alias(alias TEXT PRIMARY KEY,label TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS personal_log(mid INTEGER PRIMARY KEY,day TEXT NOT NULL,place TEXT NOT NULL,mins INTEGER,note TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS manual_team(mid TEXT,line INTEGER,day TEXT,name TEXT,norm_name TEXT,site TEXT,mins INTEGER,note TEXT,start INTEGER,end INTEGER,PRIMARY KEY(mid,line));
@@ -785,6 +856,13 @@ def run():
             done.add(kind)
         if len(done)==2:
             save("weekly_pending_sunday",sunday+timedelta(days=7))
+    def store_worker(mid,thread,result,text):
+        row,parts=result
+        db.execute("DELETE FROM shift_segments WHERE mid=?",(mid,))
+        db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,*row))
+        db.execute("INSERT OR REPLACE INTO shift_source VALUES (?,?)",(mid,text))
+        db.executemany("INSERT INTO shift_segments VALUES (?,?,?,?)",
+                       [(mid,i,site,mins) for i,(_,site,mins) in enumerate(parts,1)])
     crew_pending=None
     def on_message(m, edited=False):
         nonlocal pair, crew_pending
@@ -936,9 +1014,9 @@ def run():
                 month=arg.strip() or datetime.now(tz).strftime("%Y-%m")
                 if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
                     tell(cid,"Формат місяця: 2026-12."); return
-                data=db.execute("""SELECT name,day,site,mins,shift_source.raw
-                    FROM shifts JOIN workers USING(topic) LEFT JOIN shift_source USING(mid)
-                    WHERE substr(day,1,7)=? ORDER BY name,day,mid""",(month,)).fetchall()
+                data=db.execute("""SELECT name,day,site,mins,raw
+                    FROM worker_report_rows JOIN workers USING(topic)
+                    WHERE substr(day,1,7)=? ORDER BY name,day,mid,part""",(month,)).fetchall()
                 rows=[(n,d,site,mins) for n,d,site,mins,_ in data]
                 if not rows:
                     tell(cid,"За цей місяць підтверджених записів немає."); return
@@ -1031,7 +1109,7 @@ def run():
                 tell(cid,"Відповідай командою /recheck на саме повідомлення зі зміною в цій гілці.",thread)
                 return
             try:
-                entry=parse(content,datetime.fromtimestamp(original["date"],tz).date(),aliases())
+                entry=parse_worker(content,datetime.fromtimestamp(original["date"],tz).date(),aliases())
             except ValueError as e:
                 tell(cid,"Не зараховано: "+str(e),thread)
                 return
@@ -1039,21 +1117,22 @@ def run():
                 tell(cid,"Не знайшов дату або час у повідомленні.",thread)
                 return
             mid=original["message_id"]
-            day,site,mins=entry
+            (day,site,mins),parts=entry
             with db:
                 db.execute("DELETE FROM review WHERE mid=?",(mid,))
-                db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,day,site,mins))
-                db.execute("INSERT OR REPLACE INTO shift_source VALUES (?,?)",(mid,content))
+                store_worker(mid,thread,entry,content)
                 register_timing(thread,original,day)
             worker=db.execute("SELECT name FROM workers WHERE topic=?",(thread,)).fetchone()[0]
-            tell(cid,f"Зараховано: {worker} · {day} · {site} · {mins//60}:{mins%60:02}",thread)
+            breakdown="; ".join(f"{label} {mns//60}:{mns%60:02}" for _,label,mns in parts)
+            detail=breakdown or site
+            tell(cid,f"Зараховано: {worker} · {day} · {detail} · разом {mins//60}:{mins%60:02}",thread)
             return
         if cmd.startswith("/"):
             return
         mid=m["message_id"]
         # Handle Telegram retries and edits idempotently; keep ambiguous entries out of totals.
         try:
-            row=parse(raw,datetime.fromtimestamp(m["date"],tz).date(),aliases())
+            row=parse_worker(raw,datetime.fromtimestamp(m["date"],tz).date(),aliases())
             reason=None
         except ValueError as e:
             row=None; reason=str(e)
@@ -1064,18 +1143,18 @@ def run():
         with db:
             if row:
                 db.execute("DELETE FROM review WHERE mid=?",(mid,))
-                db.execute("INSERT OR REPLACE INTO shifts VALUES (?,?,?,?,?)",(mid,thread,*row))
-                db.execute("INSERT OR REPLACE INTO shift_source VALUES (?,?)",(mid,raw))
+                store_worker(mid,thread,row,raw)
             else:
                 removed=db.execute("DELETE FROM shifts WHERE mid=?",(mid,)).rowcount
                 db.execute("DELETE FROM shift_source WHERE mid=?",(mid,))
+                db.execute("DELETE FROM shift_segments WHERE mid=?",(mid,))
                 existing=db.execute("SELECT 1 FROM review WHERE mid=?",(mid,)).fetchone()
                 if reason or removed or existing:
                     actual_reason=reason or "запис відредаговано, не знайдено дату або час"
                     db.execute("INSERT OR REPLACE INTO review VALUES (?,?,?)",(mid,thread,actual_reason))
                     if reason or removed:
                         db.execute("INSERT OR IGNORE INTO review_notices(mid,group_id) VALUES (?,?)",(mid,cid))
-            register_timing(thread,m,row[0] if row else None)
+            register_timing(thread,m,row[0][0] if row else None)
     offset=int(cfg("offset") or 0)
     while True:
         try:
