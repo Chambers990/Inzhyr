@@ -588,6 +588,30 @@ def latest_week_due(now):
         sunday-=timedelta(days=7)
     return sunday
 
+def cache_xlsx_summary(blob,values):
+    # Formula previews (including iOS Quick Look) may not recalculate.
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    ns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    tag=lambda name:f"{{{ns}}}{name}"
+    ET.register_namespace("",ns)
+    out=io.BytesIO()
+    with ZipFile(io.BytesIO(blob)) as source, ZipFile(out,"w") as target:
+        for entry in source.infolist():
+            data=source.read(entry)
+            if entry.filename=="xl/worksheets/sheet1.xml":
+                root=ET.fromstring(data)
+                for cell in root.iter(tag("c")):
+                    coordinate=cell.get("r")
+                    if coordinate in values and cell.find(tag("f")) is not None:
+                        v=cell.find(tag("v"))
+                        if v is None:
+                            v=ET.SubElement(cell,tag("v"))
+                        v.text=format(values[coordinate],".16g")
+                data=ET.tostring(root,encoding="utf-8")
+            target.writestr(entry,data)
+    return out.getvalue()
+
 def weekly_xlsx(kind,monday,sunday,details,notes=()):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -597,7 +621,7 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
     summary=wb.active
     summary.title="Підсумок"
     detail=wb.create_sheet("Записи")
-    duration="[h]:mm"
+    hours_format="General"
     title="Tiamat · записи хлопців" if kind=="team" else "Години бійців · твої записи"
     interval=f"{monday:%d.%m.%Y} – {sunday:%d.%m.%Y}"
 
@@ -624,8 +648,8 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
             h.fill=PatternFill("solid",fgColor="17365D")
         sheet.freeze_panes="A5"
 
-    layout(summary,("Працівник","Разом, год:хв"),(36,20))
-    layout(detail,("Дата","Працівник","Об’єкт","Год:хв",
+    layout(summary,("Працівник","Разом, год"),(36,20))
+    layout(detail,("Дата","Працівник","Об’єкт","Год",
                    "Оригінальний текст" if kind=="team" else "Робота / примітка"),
            (15,32,34,13,75))
     totals={}
@@ -633,21 +657,28 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
         old=totals.setdefault(name.casefold(),[name,0])
         old[1]+=mins or 0
         put(detail,i,(date.fromisoformat(day),name,site,
-                      mins/1440 if mins is not None else None,raw or ""))
+                      mins/60 if mins is not None else None,raw or ""))
         detail.cell(i,1).number_format="dd.mm.yyyy"
-        detail.cell(i,4).number_format=duration
+        detail.cell(i,4).number_format=hours_format
         if raw:
             detail.row_dimensions[i].height=min(160,15*max(2,sum(1+len(line)//68 for line in raw.splitlines())))
     if details:
         detail.auto_filter.ref=f"A4:E{4+len(details)}"
     else:
         put(detail,5,("Немає записів за цей тиждень.",))
+    cached_hours={}
     for i,(name,mins) in enumerate(sorted(totals.values(),key=lambda x:x[0].casefold()),5):
-        put(summary,i,(name,mins/1440))
-        summary.cell(i,2).number_format=duration
+        put(summary,i,(name,))
+        # SUMIF is case-insensitive; escape Excel wildcard characters in names.
+        criterion=f'SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(A{i},"~","~~"),"*","~*"),"?","~?")'
+        cell=summary.cell(i,2,f"""=SUMIF('Записи'!$B:$B,"="&{criterion},'Записи'!$D:$D)""")
+        cell.number_format=hours_format
+        cached_hours[cell.coordinate]=mins/60
     row=5+len(totals)
-    put(summary,row,("Усього",sum(item[1] for item in totals.values())/1440))
-    summary.cell(row,2).number_format=duration
+    put(summary,row,("Усього",))
+    total=summary.cell(row,2,f"=SUM(B5:B{row-1})" if totals else "=SUM('Записи'!$D:$D)")
+    total.number_format=hours_format
+    cached_hours[total.coordinate]=sum(item[1] for item in totals.values())/60
     for cell in summary[row][:2]:
         cell.font=Font(name="Arial",size=10,bold=True)
     if kind=="manual":
@@ -661,7 +692,7 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
             put(sn,5,("Немає спільних приміток.",))
     out=io.BytesIO()
     wb.save(out)
-    return out.getvalue()
+    return cache_xlsx_summary(out.getvalue(),cached_hours)
 
 def weekly_blob(db,kind,sunday):
     monday=sunday-timedelta(days=6)
