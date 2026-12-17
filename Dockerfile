@@ -307,6 +307,42 @@ def preview_crew(raw, leader, received):
         out.append(f"{day} · {site} · {name} · {mins//60}:{mins%60:02}"+(f" · {work}" if work else ""))
     return out, list(dict.fromkeys(notes))
 
+# A compact site/floor heading is a structural cue, not a work vocabulary.
+FLOOR_TAG = r"(?:-?\d{1,2}\s*(?:np|pp|поверх(?:у)?))"
+FLOOR_SUFFIX = rf"(?:\s*\(\s*{FLOOR_TAG}\s*\)|\s+{FLOOR_TAG})"
+FLOOR_HEADING = re.compile(rf"[\w][\w.'’/-]*(?:\s+[\w][\w.'’/-]*)?{FLOOR_SUFFIX}", re.I)
+PROJECT_CODE = re.compile(rf"(?:olow|olw|олов|oloe)\s*\d{{0,2}}(?:{FLOOR_SUFFIX})?", re.I)
+
+def split_block_heading(lines, aliases):
+    """Use a clear first header with free-text notes; don't override competing headers."""
+    def heading(value):
+        field=SITE_FIELD.fullmatch(value)
+        label=field[1].strip() if field else value
+        if not label or len(label)>100 or re.search(r"\s+[+/&]\s+",label):
+            return None
+        if field:
+            return label
+        if WORK_START.search(label):
+            return None
+        if PROJECT_CODE.fullmatch(label):
+            return label
+        if FLOOR_HEADING.fullmatch(label) and not re.search(r"\b(?:по|на|для|до|за|під|біля)\b",label,re.I):
+            return label
+        base=re.sub(FLOOR_SUFFIX+r"$","",label,flags=re.I)
+        # Match complete site names, not site words embedded in a description.
+        return label if any(p.fullmatch(base) for p,_ in SITES+SITE_ALIASES+list(aliases)) else None
+
+    contents=[]
+    for line in lines:
+        value=TIME_RANGE.sub("",line).strip(" \t•|,.;:–—-")
+        if value:
+            contents.append(value)
+    if not contents:
+        return None
+    headers=[(i,label) for i,value in enumerate(contents) if (label:=heading(value))]
+    return headers[0][1] if len(headers)==1 and headers[0][0]==0 else None
+
+
 def parse_worker(raw,received,aliases=()):
     """Keep normal reports unchanged; split only clear, dated blocks with clock ranges."""
     try:
@@ -360,9 +396,16 @@ def parse_worker(raw,received,aliases=()):
         if b<=a:
             raise ValueError("кінцевий час не пізніше за початок в одному з проміжків")
         row=parse(stamp+"\n"+"\n".join(lines_for_site),received,aliases)
-        if not row or row[2]!=b-a or row[1]==SITE_EMPTY or row[1].endswith(" (час не розподілено)"):
+        if not row or row[2]!=b-a or row[1]==SITE_EMPTY:
             raise initial
-        parts.append((row[0],row[1],row[2]))
+        header=split_block_heading(lines_for_site,aliases)
+        site=header if row[1].endswith(" (час не розподілено)") else row[1]
+        # A sentence on its own without a location is not a new job site.
+        if site is None or (header is None
+                and len(site.split())>=3
+                and re.search(r"\b(?:по|на|для|під|біля)\b",site,re.I)):
+            raise initial
+        parts.append((row[0],site,row[2]))
         last_end=b
     if len({day for day,_,_ in parts})!=1 or sum(x[2] for x in parts)>18*60:
         raise ValueError("перевір дату або загальну тривалість зміни")
