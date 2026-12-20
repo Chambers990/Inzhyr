@@ -618,7 +618,7 @@ def manual_team_pdf(month,rows,day_notes=()):
     SimpleDocTemplate(out).build(story)
     return out.getvalue()
 
-WEEKLY_HOUR=13
+WEEKLY_HOUR=21
 XLSX_MIME="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 def week_bounds(day):
