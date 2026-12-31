@@ -413,7 +413,7 @@ def parse_worker(raw,received,aliases=()):
     return (parts[0][0]," + ".join(sites),sum(x[2] for x in parts)),parts
 
 
-def pdf_report(month, rows, originals=()):
+def pdf_report(month, rows, originals=(),late_records=()):
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.pdfbase import pdfmetrics
@@ -431,13 +431,14 @@ def pdf_report(month, rows, originals=()):
     totals=Counter()
     for worker,day,site,mins in rows:
         totals[worker]+=mins
+    late_counts=Counter(name.casefold() for name,day in late_records)
     hrs=lambda m: (f"{m//60}:{m%60:02}")
     wrap=lambda s: Paragraph(escape(str(s)),styles["BodyText"])
     def table(data,widths):
         t=Table([[wrap(c) for c in r] for r in data],colWidths=widths,repeatRows=1)
         t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dce8f4")),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f3f5f7")])]))
         return t
-    story=[Paragraph(f"Табель · {month}",styles["Heading1"]),table([["Працівник","Разом (год:хв)"]]+[[n,hrs(m)] for n,m in sorted(totals.items())],[300,120]),Spacer(1,18),table([["Працівник","Дата","Об’єкт","Год:хв"]]+[[n,d,s,hrs(m)] for n,d,s,m in rows],[130,85,155,50])]
+    story=[Paragraph(f"Табель · {month}",styles["Heading1"]),table([["Працівник","Разом (год:хв)","Зальоти всього"]]+[[n,hrs(m),late_counts[n.casefold()]] for n,m in sorted(totals.items())],[250,105,95]),Spacer(1,18),table([["Працівник","Дата","Об’єкт","Год:хв"]]+[[n,d,s,hrs(m)] for n,d,s,m in rows],[130,85,155,50])]
     if originals:
         from reportlab.platypus import PageBreak
         from reportlab.lib.styles import ParagraphStyle
@@ -692,18 +693,14 @@ def weekly_xlsx(kind,monday,sunday,details,notes=(),late_records=()):
         sheet.freeze_panes="A5"
 
     if kind=="team":
-        layout(summary,("Працівник","Разом, год","Залёти за тиждень","Дати залётів","Залёти всього"),(36,20,23,32,20))
-        put(summary,3,("Залёт = години подані пізніше дня зміни. Всього — на момент створення звіту (як /late).",))
-        summary.merge_cells("A3:E3")
-        summary.row_dimensions[3].height=28
-        summary.row_dimensions[4].height=28
+        layout(summary,("Працівник","Разом, год","Зальоти"),(36,20,16))
     else:
         layout(summary,("Працівник","Разом, год"),(36,20))
     # The same one-late-day-per-topic rule as /late; do not infer missing shifts as late.
-    late_by_name={}
-    for name,day in late_records:
-        late_by_name.setdefault(name.casefold(),[]).append(day)
-    week_late_total=all_late_total=0
+    from collections import Counter
+    late_by_name=Counter(name.casefold() for name,day in late_records
+                         if monday.isoformat()<=day<=sunday.isoformat())
+    week_late_total=0
     layout(detail,("Дата","Працівник","Об’єкт","Год",
                    "Оригінальний текст" if kind=="team" else "Робота / примітка"),
            (15,32,34,13,75))
@@ -730,34 +727,24 @@ def weekly_xlsx(kind,monday,sunday,details,notes=(),late_records=()):
         cell.number_format=hours_format
         cached_hours[cell.coordinate]=mins/60
         if kind=="team":
-            late_days=late_by_name.get(name.casefold(),[])
-            in_week=sorted(d for d in late_days if monday.isoformat()<=d<=sunday.isoformat())
-            count=len(in_week)
-            all_count=len(late_days)
-            dates=", ".join(date.fromisoformat(d).strftime("%d.%m.%Y") for d in in_week)
-            for col,value in ((3,count),(4,dates),(5,all_count)):
-                c=summary.cell(i,col,value)
-                c.font=Font(name="Arial",size=10,bold=(col!=4 and value>0) if col!=4 else False,color="9C0006" if col!=4 and value>0 else "000000")
-                c.alignment=Alignment(vertical="top",wrap_text=True)
-                if col!=4:
-                    c.number_format="0"
-                    if value>0:
-                        c.fill=PatternFill("solid",fgColor="FCE8E6")
-            if dates:
-                summary.row_dimensions[i].height=max(15,15*((len(dates)+30)//31))
+            count=late_by_name[name.casefold()]
+            c=summary.cell(i,3,count)
+            c.font=Font(name="Arial",size=10,bold=count>0,color="9C0006" if count>0 else "000000")
+            c.alignment=Alignment(vertical="top")
+            c.number_format="0"
+            if count:
+                c.fill=PatternFill("solid",fgColor="FCE8E6")
             week_late_total+=count
-            all_late_total+=all_count
     row=5+len(totals)
     put(summary,row,("Усього",))
     total=summary.cell(row,2,f"=SUM(B5:B{row-1})" if totals else "=SUM('Записи'!$D:$D)")
     total.number_format=hours_format
     cached_hours[total.coordinate]=sum(item[1] for item in totals.values())/60
     if kind=="team":
-        for col,letter,value in ((3,"C",week_late_total),(5,"E",all_late_total)):
-            total_late=summary.cell(row,col,f"=SUM({letter}5:{letter}{row-1})" if totals else "=0")
-            total_late.number_format="0"
-            cached_hours[total_late.coordinate]=value
-    for cell in summary[row][:(5 if kind=="team" else 2)]:
+        total_late=summary.cell(row,3,f"=SUM(C5:C{row-1})" if totals else "=0")
+        total_late.number_format="0"
+        cached_hours[total_late.coordinate]=week_late_total
+    for cell in summary[row][:(3 if kind=="team" else 2)]:
         cell.font=Font(name="Arial",size=10,bold=True)
     if kind=="manual":
         sn=wb.create_sheet("Спільні примітки")
@@ -772,6 +759,12 @@ def weekly_xlsx(kind,monday,sunday,details,notes=(),late_records=()):
     wb.save(out)
     return cache_xlsx_summary(out.getvalue(),cached_hours)
 
+def recorded_late_days(db):
+    # Same as /late: earliest submission for each worker topic and work day.
+    return db.execute("""SELECT w.name,s.day FROM (
+      SELECT topic,day FROM timing_sources GROUP BY topic,day HAVING MIN(sent_day)>day
+    ) s JOIN workers w ON s.topic=w.topic ORDER BY s.day,w.name""").fetchall()
+
 def weekly_blob(db,kind,sunday):
     monday=sunday-timedelta(days=6)
     window=(monday.isoformat(),sunday.isoformat())
@@ -781,11 +774,7 @@ def weekly_blob(db,kind,sunday):
           FROM worker_report_rows s JOIN workers w USING(topic)
           WHERE s.day BETWEEN ? AND ? ORDER BY s.day,w.name,s.mid,s.part""",window).fetchall()
         notes=[]
-        # Group by worker topic and work day BEFORE counting to match /late and
-        # avoid multiplying a late shift that was split into multiple objects.
-        late_records=db.execute("""SELECT w.name,s.day FROM (
-          SELECT topic,day FROM timing_sources GROUP BY topic,day HAVING MIN(sent_day)>day
-        ) s JOIN workers w ON s.topic=w.topic ORDER BY s.day,w.name""").fetchall()
+        late_records=recorded_late_days(db)
     else:
         rows=db.execute("""SELECT day,name,site,mins,note FROM manual_team
           WHERE day BETWEEN ? AND ? ORDER BY day,norm_name,start,mid,line""",window).fetchall()
@@ -1137,7 +1126,7 @@ def run():
                     tell(cid,"За цей місяць підтверджених записів немає."); return
                 if cmd=="/report":
                     try:
-                        blob=pdf_report(month,rows,[(n,d,raw) for n,d,_,_,raw in data if raw])
+                        blob=pdf_report(month,rows,[(n,d,raw) for n,d,_,_,raw in data if raw],recorded_late_days(db))
                     except (ImportError,RuntimeError):
                         tell(cid,"Для PDF встанови reportlab і шрифт Arial або DejaVu Sans. Таблицю можна отримати через /csv."); return
                     document(cid,f"timesheet-{month}.pdf",blob,"application/pdf")
