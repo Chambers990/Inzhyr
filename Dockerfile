@@ -6,11 +6,11 @@ RUN pip install --no-cache-dir reportlab==4.4.9 tzdata openpyxl==3.1.5
 COPY <<'TIAMAT_APP' /app/tiamat_bot.py
 #!/usr/bin/env python3
 """Telegram test bot: local storage, one bound group, owner-only reports."""
-import csv, io, json, os, re, secrets, sqlite3, sys, time
+import csv, io, json, os, re, secrets, sqlite3, sys, time, hashlib, threading
 from datetime import date, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 
 DAY = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?\.?(?!\d)")
 CLOCK = re.compile(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*[-–—/]\s*(\d{1,2}):(\d{2})(?![\d:])")
@@ -783,6 +783,68 @@ def weekly_blob(db,kind,sunday):
     name=("tiamat" if kind=="team" else "moyi-zapysy")+f"-{monday}_{sunday}.xlsx"
     return name,weekly_xlsx(kind,monday,sunday,rows,notes,late_records)
 
+# Optional one-way bridge: the owner's manual group only. Never modifies the old DB.
+def collect_manual_snapshots(db_path):
+    with sqlite3.connect(Path(db_path).resolve().as_uri()+"?mode=ro", uri=True, timeout=3) as read_db:
+        read_db.execute("BEGIN")
+        if not read_db.execute("SELECT 1 FROM cfg WHERE k='manual_group' AND v<>''").fetchone():
+            return None
+        rows=read_db.execute("SELECT mid,line,day,name,norm_name,site,mins,note,start,end FROM manual_team ORDER BY day,norm_name,start,mid,line").fetchall()
+        notes=read_db.execute("SELECT day,note FROM manual_team_notes ORDER BY day,mid,line").fetchall()
+    result={}
+    for mid,line,day,name,alias,site,mins,note,start,end in rows:
+        rec={"id":hashlib.sha256((str(mid)+"|"+str(line)).encode()).hexdigest(),"date":day,"name":name,"alias":alias,"site":site or "","mins":mins,"note":note or "","start":start,"end":end}
+        result.setdefault(day[:7],{"records":[],"notes":[]})["records"].append(rec)
+    for day,note in notes:
+        result.setdefault(day[:7],{"records":[],"notes":[]})["notes"].append({"date":day,"note":note or ""})
+    return result
+
+def start_manual_sync(db_path):
+    key=(os.getenv("TIAMAT_SYNC_KEY") or "").strip().upper()
+    if not re.fullmatch(r"[A-F0-9]{64}",key):
+        return
+    base="https://tiamat-miniapp-test.melodiccob128.chatgpt.site/api/legacy/"
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            return None
+    opener=build_opener(NoRedirect())
+    def send(path,payload=None):
+        data=None if payload is None else json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
+        req=Request(base+path,data=data,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+        with opener.open(req,timeout=8) as response:
+            result=json.load(response)
+        return result
+    def loop():
+        fingerprints={}
+        remote_months=None
+        while True:
+            try:
+                snapshots=collect_manual_snapshots(db_path)
+                if snapshots is not None:
+                    if remote_months is None:
+                        remote_months=set(send("sync-months").get("months",[]))
+                    # An edited old message may change months or remove the last record.
+                    # Send the complete month, including an empty one, so edits replace rather than duplicate.
+                    changed=False
+                    for month in sorted(set(snapshots)|remote_months):
+                        value=snapshots.get(month,{"records":[],"notes":[]})
+                        digest=hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+                        if fingerprints.get(month)==digest:
+                            continue
+                        accepted=send("sync",{"month":month,"generated_at":int(time.time()),**value})
+                        if not accepted.get("ok"):
+                            raise RuntimeError("sync not accepted")
+                        fingerprints[month]=digest
+                        remote_months.add(month)
+                        changed=True
+                    if changed:
+                        print("TIAMAT manual sync ready.",flush=True)
+            except Exception:
+                # A bridge failure never blocks Telegram polling and never logs credentials or records.
+                print("TIAMAT manual sync unavailable; retry in 60 seconds.",file=sys.stderr,flush=True)
+            time.sleep(60)
+    threading.Thread(target=loop,name="tiamat-manual-sync",daemon=True).start()
+
 def run():
     from zoneinfo import ZoneInfo
     tz=ZoneInfo("Europe/Prague")
@@ -821,6 +883,7 @@ def run():
       CREATE TABLE IF NOT EXISTS timing_alerts(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS manual_team_day_person ON manual_team(day,norm_name);
     """)
+    start_manual_sync(os.environ["TIMESHEET_DB"])
     def aliases():
         return [(re.compile(r"(?<!\w)"+re.escape(a)+r"(?!\w)",re.I),b)
                 for a,b in db.execute("SELECT alias,label FROM site_alias ORDER BY length(alias) DESC")]
@@ -1285,3 +1348,4 @@ if __name__=="__main__":
 
 TIAMAT_APP
 CMD ["python", "-u", "/app/tiamat_bot.py"]
+
