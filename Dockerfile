@@ -655,7 +655,7 @@ def cache_xlsx_summary(blob,values):
             target.writestr(entry,data)
     return out.getvalue()
 
-def weekly_xlsx(kind,monday,sunday,details,notes=()):
+def weekly_xlsx(kind,monday,sunday,details,notes=(),late_records=()):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -691,7 +691,19 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
             h.fill=PatternFill("solid",fgColor="17365D")
         sheet.freeze_panes="A5"
 
-    layout(summary,("Працівник","Разом, год"),(36,20))
+    if kind=="team":
+        layout(summary,("Працівник","Разом, год","Залёти за тиждень","Дати залётів","Залёти всього"),(36,20,23,32,20))
+        put(summary,3,("Залёт = години подані пізніше дня зміни. Всього — на момент створення звіту (як /late).",))
+        summary.merge_cells("A3:E3")
+        summary.row_dimensions[3].height=28
+        summary.row_dimensions[4].height=28
+    else:
+        layout(summary,("Працівник","Разом, год"),(36,20))
+    # The same one-late-day-per-topic rule as /late; do not infer missing shifts as late.
+    late_by_name={}
+    for name,day in late_records:
+        late_by_name.setdefault(name.casefold(),[]).append(day)
+    week_late_total=all_late_total=0
     layout(detail,("Дата","Працівник","Об’єкт","Год",
                    "Оригінальний текст" if kind=="team" else "Робота / примітка"),
            (15,32,34,13,75))
@@ -717,12 +729,35 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
         cell=summary.cell(i,2,f"""=SUMIF('Записи'!$B:$B,"="&{criterion},'Записи'!$D:$D)""")
         cell.number_format=hours_format
         cached_hours[cell.coordinate]=mins/60
+        if kind=="team":
+            late_days=late_by_name.get(name.casefold(),[])
+            in_week=sorted(d for d in late_days if monday.isoformat()<=d<=sunday.isoformat())
+            count=len(in_week)
+            all_count=len(late_days)
+            dates=", ".join(date.fromisoformat(d).strftime("%d.%m.%Y") for d in in_week)
+            for col,value in ((3,count),(4,dates),(5,all_count)):
+                c=summary.cell(i,col,value)
+                c.font=Font(name="Arial",size=10,bold=(col!=4 and value>0) if col!=4 else False,color="9C0006" if col!=4 and value>0 else "000000")
+                c.alignment=Alignment(vertical="top",wrap_text=True)
+                if col!=4:
+                    c.number_format="0"
+                    if value>0:
+                        c.fill=PatternFill("solid",fgColor="FCE8E6")
+            if dates:
+                summary.row_dimensions[i].height=max(15,15*((len(dates)+30)//31))
+            week_late_total+=count
+            all_late_total+=all_count
     row=5+len(totals)
     put(summary,row,("Усього",))
     total=summary.cell(row,2,f"=SUM(B5:B{row-1})" if totals else "=SUM('Записи'!$D:$D)")
     total.number_format=hours_format
     cached_hours[total.coordinate]=sum(item[1] for item in totals.values())/60
-    for cell in summary[row][:2]:
+    if kind=="team":
+        for col,letter,value in ((3,"C",week_late_total),(5,"E",all_late_total)):
+            total_late=summary.cell(row,col,f"=SUM({letter}5:{letter}{row-1})" if totals else "=0")
+            total_late.number_format="0"
+            cached_hours[total_late.coordinate]=value
+    for cell in summary[row][:(5 if kind=="team" else 2)]:
         cell.font=Font(name="Arial",size=10,bold=True)
     if kind=="manual":
         sn=wb.create_sheet("Спільні примітки")
@@ -740,18 +775,24 @@ def weekly_xlsx(kind,monday,sunday,details,notes=()):
 def weekly_blob(db,kind,sunday):
     monday=sunday-timedelta(days=6)
     window=(monday.isoformat(),sunday.isoformat())
+    late_records=[]
     if kind=="team":
         rows=db.execute("""SELECT s.day,w.name,s.site,s.mins,COALESCE(s.raw,'')
           FROM worker_report_rows s JOIN workers w USING(topic)
           WHERE s.day BETWEEN ? AND ? ORDER BY s.day,w.name,s.mid,s.part""",window).fetchall()
         notes=[]
+        # Group by worker topic and work day BEFORE counting to match /late and
+        # avoid multiplying a late shift that was split into multiple objects.
+        late_records=db.execute("""SELECT w.name,s.day FROM (
+          SELECT topic,day FROM timing_sources GROUP BY topic,day HAVING MIN(sent_day)>day
+        ) s JOIN workers w ON s.topic=w.topic ORDER BY s.day,w.name""").fetchall()
     else:
         rows=db.execute("""SELECT day,name,site,mins,note FROM manual_team
           WHERE day BETWEEN ? AND ? ORDER BY day,norm_name,start,mid,line""",window).fetchall()
         notes=db.execute("""SELECT day,note FROM manual_team_notes WHERE day BETWEEN ? AND ?
           ORDER BY day,mid,line""",window).fetchall()
     name=("tiamat" if kind=="team" else "moyi-zapysy")+f"-{monday}_{sunday}.xlsx"
-    return name,weekly_xlsx(kind,monday,sunday,rows,notes)
+    return name,weekly_xlsx(kind,monday,sunday,rows,notes,late_records)
 
 def run():
     from zoneinfo import ZoneInfo
