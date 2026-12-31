@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core curl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir reportlab==4.4.9 tzdata openpyxl==3.1.5
 COPY <<'TIAMAT_APP' /app/tiamat_bot.py
 #!/usr/bin/env python3
 """Telegram test bot: local storage, one bound group, owner-only reports."""
-import csv, io, json, os, re, secrets, sqlite3, sys, time, hashlib, threading
+import csv, io, json, os, re, secrets, sqlite3, sys, time, hashlib, threading, subprocess
 from datetime import date, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
-from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
+from urllib.request import Request, urlopen
 
 DAY = re.compile(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?\.?(?!\d)")
 CLOCK = re.compile(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*[-–—/]\s*(\d{1,2}):(\d{2})(?![\d:])")
@@ -804,16 +804,25 @@ def start_manual_sync(db_path):
     if not re.fullmatch(r"[A-F0-9]{64}",key):
         return
     base="https://tiamat-miniapp-test.melodiccob128.chatgpt.site/api/legacy/"
-    class NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self,req,fp,code,msg,headers,newurl):
-            return None
-    opener=build_opener(NoRedirect())
+    class SyncError(RuntimeError):
+        def __init__(self,status):
+            self.status=status
     def send(path,payload=None):
-        data=None if payload is None else json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
-        req=Request(base+path,data=data,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
-        with opener.open(req,timeout=8) as response:
-            result=json.load(response)
-        return result
+        # curl is a normal API client; credentials travel through stdin, not command line args.
+        # No redirects or browser impersonation.
+        header=json.dumps("Authorization: Bearer "+key)
+        config="header = "+header+"\nheader = \"Content-Type: application/json\"\n"
+        if payload is not None:
+            data=json.dumps(payload,ensure_ascii=False,separators=(",",":"))
+            config+="data-binary = "+json.dumps(data,ensure_ascii=False)+"\n"
+        cmd=["curl","--silent","--show-error","--proto","=https","--connect-timeout","8","--max-time","20","--write-out","\n%{http_code}","--config","-",base+path]
+        run=subprocess.run(cmd,input=config.encode("utf-8"),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=23,check=False)
+        if run.returncode:
+            raise SyncError("curl-"+str(run.returncode))
+        body,status=run.stdout.rsplit(b"\n",1)
+        if status != b"200":
+            raise SyncError("HTTP-"+status.decode("ascii",errors="replace")[:3])
+        return json.loads(body)
     def loop():
         fingerprints={}
         remote_months=None
@@ -839,9 +848,10 @@ def start_manual_sync(db_path):
                         changed=True
                     if changed:
                         print("TIAMAT manual sync ready.",flush=True)
-            except Exception:
+            except Exception as exc:
                 # A bridge failure never blocks Telegram polling and never logs credentials or records.
-                print("TIAMAT manual sync unavailable; retry in 60 seconds.",file=sys.stderr,flush=True)
+                reason=exc.status if isinstance(exc,SyncError) else type(exc).__name__
+                print(f"TIAMAT manual sync unavailable ({reason}); retry in 60 seconds.",file=sys.stderr,flush=True)
             time.sleep(60)
     threading.Thread(target=loop,name="tiamat-manual-sync",daemon=True).start()
 
