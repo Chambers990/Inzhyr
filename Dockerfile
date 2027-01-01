@@ -1215,6 +1215,15 @@ def run():
             return
         group=cfg("group"); thread=m.get("message_thread_id")
         manual_group=cfg("manual_group")
+        # Owner-only launcher for the new Mini App in the already-bound work group.
+        # This command never reads/writes timesheets and never changes the bot token.
+        if cmd=="/appbutton":
+            if not edited and uid==owner and group==str(cid) and not u.get("is_bot") and not m.get("sender_chat"):
+                body={"chat_id":cid,"text":"📲 TIAMAT GROUP\nРобочий додаток","reply_markup":{"inline_keyboard":[[{"text":"📲 Відкрити TIAMAT","url":"https://t.me/TiamatgroupBot?startapp"}]]}}
+                if thread and thread!=1:
+                    body["message_thread_id"]=thread
+                api("sendMessage",body)
+            return
         if manual_group==str(cid) and m.get("migrate_to_chat_id"):
             save("manual_group",m["migrate_to_chat_id"])
             return
